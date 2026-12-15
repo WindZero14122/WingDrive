@@ -12,6 +12,115 @@ bool activeJob(Map j) =>
     const {'queued', 'running', 'pausing'}.contains(j['State']);
 
 extension Transfers on _DriveState {
+  Future<void> transferSettings() async {
+    Map<String, dynamic>? loaded;
+    await run('正在读取设置', () async {
+      try {
+        loaded = Map<String, dynamic>.from(await core!.call('limits'));
+      } catch (e) {
+        if (mounted) notice(e is String ? e : '无法读取传输设置');
+      }
+    });
+    final limits = loaded;
+    if (!mounted || limits == null) return;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, redraw) {
+          Widget choice(String key, String label, List<int> values) =>
+              DropdownButtonFormField<int>(
+                initialValue: limits[key],
+                decoration: InputDecoration(labelText: label),
+                items: [
+                  for (final n in {
+                    ...values,
+                    limits[key] as int,
+                  }.toList()..sort())
+                    DropdownMenuItem(
+                      value: n,
+                      child: Text(
+                        key == 'Parallel'
+                            ? '$n 个任务'
+                            : n == 0
+                            ? '不限速'
+                            : '${sizeText(n * 1024)}/s',
+                      ),
+                    ),
+                ],
+                onChanged: (n) {
+                  if (n != null) redraw(() => limits[key] = n);
+                },
+              );
+          const rates = [
+            0,
+            128,
+            256,
+            512,
+            1024,
+            2048,
+            4096,
+            8192,
+            16384,
+            32768,
+            65536,
+          ];
+          return AlertDialog(
+            title: const Text('传输设置'),
+            scrollable: true,
+            content: SizedBox(
+              width: 320,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  choice('Parallel', '同时传输', List.generate(8, (i) => i + 1)),
+                  choice('UpKiB', '上传总速度', rates),
+                  choice('DownKiB', '下载总速度', rates),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('保存'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (!mounted || saved != true) return;
+    await run('正在保存设置', () async {
+      try {
+        final result = await core!.call(
+          'setLimits',
+          options: {'Limits': limits},
+        );
+        if (mounted) {
+          applyJobs(result);
+          notice('已保存传输设置');
+        }
+      } catch (e) {
+        if (mounted) notice(e is String ? e : '无法更新传输设置');
+      }
+    });
+  }
+
+  String timing(Map j) {
+    final speed = samples[j['Key']]?.$3 ?? 0;
+    if (speed <= 0 || j['State'] != 'running') return '';
+    final seconds = ((j['Size'] - j['Done']) / speed).ceil();
+    final eta = seconds >= 3600
+        ? '${seconds ~/ 3600} 小时 ${seconds % 3600 ~/ 60} 分'
+        : seconds >= 60
+        ? '${seconds ~/ 60} 分 ${seconds % 60} 秒'
+        : '$seconds 秒';
+    return '   ${sizeText(speed)}/s${seconds > 0 ? '   剩余 $eta' : ''}';
+  }
+
   Future<void> handleClose() async {
     if (closing) return;
     if (busy && signed) {
@@ -62,7 +171,10 @@ extension Transfers on _DriveState {
           if (mounted) applyJobs(await core!.call('jobs'));
         }
       }
-      if (mounted) await windowManager.destroy();
+      if (mounted) {
+        await windowManager.setPreventClose(false);
+        await windowManager.close();
+      }
     } catch (e) {
       if (mounted) notice(e is String ? e : '无法退出，请稍后重试');
     } finally {
@@ -111,7 +223,45 @@ extension Transfers on _DriveState {
 
   void applyJobs(List result, {bool initial = false}) {
     final updated = result.cast<Map>();
+    if (widget.native && jobs.any(activeJob) != updated.any(activeJob)) {
+      unawaited(windowManager.setPreventClose(updated.any(activeJob)));
+    }
+    final now = samplingClock.elapsedMilliseconds;
+    final running = {
+      for (final j in updated)
+        if (j['State'] == 'running') j['Key'] as String: j['Done'] as int,
+    };
+    samples.removeWhere((k, _) => !running.containsKey(k));
+    running.forEach((key, bytes) {
+      final old = samples[key];
+      if (old == null || old.$2 > bytes) {
+        samples[key] = (now, bytes, 0);
+      } else if (now - old.$1 >= 500) {
+        samples[key] = (
+          now,
+          bytes,
+          ((bytes - old.$2) * 1000) ~/ (now - old.$1),
+        );
+      }
+    });
     final previous = {for (final j in jobs) j['Key']: j['State']};
+    if (widget.native &&
+        !initial &&
+        !closing &&
+        jobs.any(activeJob) &&
+        !updated.any(activeJob) &&
+        updated.any(
+          (j) =>
+              previous[j['Key']] != j['State'] &&
+              const {'done', 'failed'}.contains(j['State']),
+        )) {
+      final failed = updated.any((j) => j['State'] == 'failed');
+      unawaited(
+        const MethodChannel(
+          'wingdrive/tray',
+        ).invokeMethod<void>(failed ? 'failed' : 'complete'),
+      );
+    }
     final finished = updated.where(
       (j) => j['State'] == 'done' && previous[j['Key']] != 'done' && !initial,
     );
@@ -220,6 +370,7 @@ extension Transfers on _DriveState {
             '上传' => j['Upload'] as bool,
             '下载' => !j['Upload'],
             '未完成' => j['State'] != 'done',
+            '失败' => j['State'] == 'failed',
             '已完成' => j['State'] == 'done',
             _ => true,
           },
@@ -277,7 +428,7 @@ extension Transfers on _DriveState {
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
-                for (final name in ['全部', '下载', '上传', '未完成', '已完成'])
+                for (final name in ['全部', '下载', '上传', '未完成', '失败', '已完成'])
                   TextButton(
                     onPressed: () => update(() => jobFilter = name),
                     style: TextButton.styleFrom(
@@ -385,7 +536,7 @@ extension Transfers on _DriveState {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '${jobLabels[state]}   ${sizeText(done)} / ${sizeText(total)}   ${(progress * 100).toStringAsFixed(1)}%',
+                  '${jobLabels[state]}   ${sizeText(done)} / ${sizeText(total)}   ${(progress * 100).toStringAsFixed(1)}%${timing(j)}',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 if (state == 'failed')

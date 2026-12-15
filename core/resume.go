@@ -26,7 +26,16 @@ func (q *transferQueue) download(ctx context.Context, d *drive.FS, t *transfer) 
 	if h, ok := e.(interface{ ContentMD5() string }); ok {
 		digest = h.ContentMD5()
 	}
-	return resumeFile(ctx, t, digest, func(offset int64) (io.ReadCloser, error) { return d.OpenRange(ctx, e, offset) }, func(n int64) { q.mu.Lock(); t.Done = n; q.mu.Unlock() })
+	return resumeFile(ctx, t, digest, func(offset int64) (io.ReadCloser, error) {
+		src, err := d.OpenRange(ctx, e, offset)
+		if err != nil {
+			return nil, err
+		}
+		return struct {
+			io.Reader
+			io.Closer
+		}{pacedReader{ctx, &q.down, src, nil}, src}, nil
+	}, func(n int64) { q.mu.Lock(); t.Done = n; q.mu.Unlock() })
 }
 
 func resumeFile(ctx context.Context, t *transfer, digest string, open func(int64) (io.ReadCloser, error), progress func(int64)) error {

@@ -48,6 +48,19 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "wingdrive/tray",
       &flutter::StandardMethodCodec::GetInstance());
   tray.SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() == "complete" || call.method_name() == "failed") {
+      if (!IsWindowVisible(GetHandle())) {
+        auto data = TrayData(GetHandle());
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = call.method_name() == "failed" ? NIIF_WARNING : NIIF_INFO;
+        wcscpy_s(data.szInfoTitle, L"WingDrive");
+        wcscpy_s(data.szInfo, call.method_name() == "failed"
+            ? L"部分任务失败，请打开传输中心查看。" : L"本次传输已完成。");
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+      }
+      result->Success();
+      return;
+    }
     if (call.method_name() != "hide") { result->NotImplemented(); return; }
     auto data = TrayData(GetHandle());
     if (Shell_NotifyIconW(NIM_ADD, &data)) {
@@ -85,7 +98,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   static const UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
   if (message == WM_DESTROY || message == kTrayMessage || message == taskbar_created) {
-    if (message == kTrayMessage && lparam != WM_LBUTTONUP && lparam != WM_RBUTTONUP) return 0;
+    if (message == kTrayMessage && lparam != WM_LBUTTONUP &&
+        lparam != WM_RBUTTONUP && lparam != NIN_BALLOONUSERCLICK) return 0;
     auto data = TrayData(hwnd);
     Shell_NotifyIconW(NIM_DELETE, &data);
     if (message != WM_DESTROY) {

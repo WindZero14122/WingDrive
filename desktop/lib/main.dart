@@ -97,7 +97,10 @@ class Drive extends StatefulWidget {
 class _DriveState extends State<Drive> with WindowListener {
   bool closing = false;
   @override
-  void onWindowClose() => handleClose();
+  void onWindowClose() {
+    if (jobs.any(activeJob)) unawaited(handleClose());
+  }
+
   Core? core;
   String? qr, error;
   bool signed = false, busy = false;
@@ -110,6 +113,8 @@ class _DriveState extends State<Drive> with WindowListener {
   final filesFocus = FocusNode();
   Timer? poll;
   List<Map> jobs = [];
+  final samplingClock = Stopwatch()..start();
+  final samples = <String, (int, int, int)>{};
   bool transferView = false;
   String jobFilter = '全部';
   String? jobError;
@@ -126,7 +131,6 @@ class _DriveState extends State<Drive> with WindowListener {
     super.initState();
     if (widget.native) {
       windowManager.addListener(this);
-      unawaited(windowManager.setPreventClose(true));
     }
     login(restore: true);
   }
@@ -179,6 +183,7 @@ class _DriveState extends State<Drive> with WindowListener {
   Future<void> login({bool restore = false}) async {
     poll?.cancel();
     jobs = [];
+    samples.clear();
     transferView = false;
     jobFilter = '全部';
     jobError = null;
@@ -517,6 +522,15 @@ class _DriveState extends State<Drive> with WindowListener {
                     onTap: () => run('正在读取家庭云', families),
                   ),
                   transferLink(wide),
+                  ListTile(
+                    leading: const Icon(Icons.settings_outlined),
+                    title: const Text('传输设置'),
+                    enabled: !busy,
+                    onTap: () {
+                      if (!wide) Navigator.pop(context);
+                      transferSettings();
+                    },
+                  ),
                   ...places(wide),
                 ],
               ),

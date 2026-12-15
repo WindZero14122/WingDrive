@@ -50,6 +50,12 @@ type UploadCheckpoint struct {
 	Parts                 int
 }
 type uploadKey struct{}
+type bodyKey struct{}
+
+func WrapUploadBody(ctx context.Context, wrap func(io.Reader) io.Reader) context.Context {
+	return context.WithValue(ctx, bodyKey{}, wrap)
+}
+
 type tracking struct {
 	saved UploadCheckpoint
 	save  func(UploadCheckpoint) error
@@ -335,7 +341,11 @@ func (u *uploader) getUploadTarget(uploadID, partInfo string) (uploadTarget, err
 }
 
 func (u *uploader) putPart(part pkg.Part, target uploadTarget) error {
-	req, err := http.NewRequestWithContext(u.ctx, http.MethodPut, target.RequestURL, part.Data())
+	body := part.Data()
+	if wrap, ok := u.ctx.Value(bodyKey{}).(func(io.Reader) io.Reader); ok {
+		body = wrap(body)
+	}
+	req, err := http.NewRequestWithContext(u.ctx, http.MethodPut, target.RequestURL, body)
 	if err != nil {
 		return err
 	}

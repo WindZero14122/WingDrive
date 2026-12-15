@@ -1,8 +1,25 @@
-# WingDrive 0.1.1 (Windows x64 开发预览)
+# WingDrive 0.3.0 (Windows x64 开发预览)
 
 天翼云盘第三方客户端。解压 `dist/WingDrive-windows-x64.zip` 后运行 `WingDrive.exe`，保留同目录的 `wing-core.exe`、DLL 和 data。首次扫码后，Windows 当前用户的 DPAPI 加密会话保存在 `%LOCALAPPDATA%\WingDrive\session.v1.dpapi`，不保存密码。关窗后重启自动恢复；点击“退出登录”清除本机保存的会话。网络失败可刷新，服务端登录失效时请退出并重新扫码。
 
-`desktop/` 是独立 Flutter 入口，复用红枫 Windows runner。`core/` 是随包启动的 Go 核心，通过标准输入输出串行收发 JSON，不开放本地 HTTP 端口。个人云、家庭云、当前目录过滤、新建文件夹、单文件上传和下载已接线。点击文件打开另存为，遇到已有文件请改名。暂不支持传输队列、断点恢复或后台托盘。
+`desktop/` 是独立 Flutter 入口，复用红枫 Windows runner。`core/` 是随包启动的 Go 核心，通过标准输入输出收发 JSON，不开放本地 HTTP 端口。
+
+## 当前功能
+
+- 个人云与家庭云浏览、列表和网格、多选、右键菜单、文件属性、目录筛选与递归搜索、收藏和最近访问。支持重命名、复制、移动、删除和跨空间复制。
+- 图片、文本、视频和音频预览。可拖入文件上传，批量下载时选择目标目录。遇到同名文件不会自动覆盖。
+- 传输中心支持暂停、继续、重试、重新开始、移除和清除完成记录。默认 3 个任务并发，可设置 1 至 8 个；降低并发时已有任务继续，新任务等待空位。上传和下载分别共享限速。
+- 有活动任务时关窗可选择后台继续或暂停退出。点击托盘图标返回传输中心。重启后未完成的活动任务转为暂停，不自动消耗流量。
+- 队列和设置使用当前 Windows 用户的 DPAPI 加密，存放于会话旁的 `tasks-*.dpapi`，每个队列最多 500 条记录。请先完成或移除未完成任务，再退出登录。退出登录会清除该会话的收藏和传输记录。
+- 下载临时文件位于目标目录，名为 `.wing-*.part`。续传前检查文件标识和大小，完成时核对可用的云端 MD5。上传只保存云端已确认的分片，暂停后显示的进度可能回退至最近的分片边界。云端断点过期时可选择重新开始。
+
+## 后续开发清单
+
+1. 文件管理：补充账户资料、回收站入口和完整设置。
+2. 传输：文件夹递归上传下载、冲突策略、队列存储扩展与 SQLite 迁移评估。
+3. 预览与分享：PDF、Markdown 与代码预览、本地默认应用打开、分享生成与转存、回收站恢复和清理。
+4. Windows 集成：资源管理器上传、磁盘挂载、自动备份与双向同步、文件监听、开机启动、更新、安装包、多账号。
+5. Android 另行适配共享核心和 Flutter 界面、后台传输、相册备份和系统分享。
 
 ## Windows 构建
 
@@ -19,7 +36,7 @@ flutter test
 ## 上游
 
 - [honmaple/maple-file](https://github.com/honmaple/maple-file/tree/168a40c12f3aa3febac25777d25c00ce43b3aee2)，保留原 GPL 许可证。`app/`、`server/` 和原发布工作流仍对应红枫，不是 WingDrive 构建入口。
-- [gowsp/cloud189](https://github.com/gowsp/cloud189/tree/cb51d6aef0bf9dc1e521c7968843350a27af2c77)，`core/cloud189/` 只保留客户端依赖包与测试，见其 Apache-2.0 LICENSE。WingDrive 修改了登录回调、请求取消和异常处理。未运行需要账号的集成测试。
+- [gowsp/cloud189](https://github.com/gowsp/cloud189/tree/cb51d6aef0bf9dc1e521c7968843350a27af2c77)，`core/cloud189/` 只保留客户端依赖包与测试，见其 Apache-2.0 LICENSE。WingDrive 修改了登录回调、请求取消、异常处理、文件操作和断点传输。常规单元测试不需要真实账号。
 
 ---
 

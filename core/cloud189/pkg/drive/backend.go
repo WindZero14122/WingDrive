@@ -35,6 +35,7 @@ type Usage struct {
 
 type PutOptions struct {
 	Overwrite bool
+	Exclusive bool
 }
 
 // ConflictPolicy controls duplicate-name resolution for copy and move.

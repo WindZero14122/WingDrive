@@ -8,6 +8,7 @@ import (
 	"errors"
 	"github.com/gowsp/cloud189/pkg/app"
 	"github.com/gowsp/cloud189/pkg/drive"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -33,12 +34,15 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
+	sent int64
 	transferView
 	Checkpoint app.UploadCheckpoint
 	Modified   int64
 	cancel     context.CancelFunc
 }
 type transferQueue struct {
+	limits      limits
+	up, down    pacer
 	lock        *os.File
 	mu          sync.Mutex
 	file        string
@@ -51,6 +55,7 @@ type transferQueue struct {
 func validToken(s string) bool   { _, err := hex.DecodeString(s); return len(s) == 32 && err == nil }
 func (t *transfer) part() string { return filepath.Join(filepath.Dir(t.Local), ".wing-"+t.Key+".part") }
 func (q *transferQueue) load() error {
+	q.limits = limits{Parallel: 3}
 	raw, err := os.ReadFile(q.file)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -63,7 +68,15 @@ func (q *transferQueue) load() error {
 		return errQueue
 	}
 	defer clear(data)
-	if json.Unmarshal(data, &q.items) != nil {
+	if len(data) > 0 && data[0] == '{' {
+		var saved queueSnapshot
+		if json.Unmarshal(data, &saved) != nil || !saved.Limits.valid() {
+			return errQueue
+		}
+		q.items, q.limits = saved.Items, saved.Limits
+		q.up.set(q.limits.UpKiB)
+		q.down.set(q.limits.DownKiB)
+	} else if json.Unmarshal(data, &q.items) != nil {
 		return errQueue
 	}
 	for _, t := range q.items {
@@ -82,9 +95,18 @@ func (q *transferQueue) load() error {
 	}
 	return nil
 }
+
+type queueSnapshot struct {
+	Items  []*transfer
+	Limits limits
+}
+
 func (q *transferQueue) save() error {
 	q.dirty = true
-	data, err := json.Marshal(q.items)
+	if q.limits.Parallel == 0 {
+		q.limits.Parallel = 3
+	}
+	data, err := json.Marshal(queueSnapshot{q.items, q.limits})
 	if err != nil || len(data) > 900<<10 {
 		return errQueue
 	}
@@ -133,6 +155,9 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 	q := s.queue
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if r.Op == "limits" {
+		return q.limits, nil
+	}
 	if r.Op != "jobs" {
 		data, err := s.client.MarshalSession()
 		if err != nil {
@@ -152,7 +177,11 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 	}
 	views := make([]transferView, 0, len(q.items))
 	for _, t := range q.items {
-		views = append(views, t.transferView)
+		v := t.transferView
+		if t.Upload && t.State == "running" {
+			v.Done = min(t.Size, t.Done+t.sent)
+		}
+		views = append(views, v)
 	}
 	return views, nil
 }
@@ -203,6 +232,19 @@ func (q *transferQueue) enqueue(specs []transferSpec) error {
 }
 func (q *transferQueue) command(r request) error {
 	switch r.Op {
+	case "setLimits":
+		if !r.Limits.valid() {
+			return fs.ErrInvalid
+		}
+		old := q.limits
+		q.limits = r.Limits
+		if err := q.save(); err != nil {
+			q.limits = old
+			return err
+		}
+		q.up.set(q.limits.UpKiB)
+		q.down.set(q.limits.DownKiB)
+		return nil
 	case "pauseAll", "resumeAll":
 		for _, t := range q.items {
 			if r.Op == "pauseAll" {
@@ -295,7 +337,7 @@ func (q *transferQueue) start() {
 		}
 	}
 	for _, t := range q.items {
-		if running >= 3 {
+		if running >= q.limits.Parallel {
 			return
 		}
 		if t.State != "queued" {
@@ -311,6 +353,7 @@ func (q *transferQueue) start() {
 		c.OnRefresh(func() error { return nil })
 		ctx, cancel := context.WithTimeout(q.ctx, 24*time.Hour)
 		t.cancel = cancel
+		t.sent = 0
 		t.State = "running"
 		running++
 		go q.work(ctx, c, t)
@@ -383,10 +426,14 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		t.Checkpoint = cp
+		t.sent = 0
 		t.Done = min(t.Size, int64(cp.Parts)*app.UploadPartSize)
 		return q.save()
 	})
-	entry, err := d.PutFile(ctx, dest, t.Local, drive.PutOptions{})
+	ctx = app.WrapUploadBody(ctx, func(r io.Reader) io.Reader {
+		return pacedReader{ctx, &q.up, r, func(n int) { q.mu.Lock(); t.sent += int64(n); q.mu.Unlock() }}
+	})
+	entry, err := d.PutFile(ctx, dest, t.Local, drive.PutOptions{Exclusive: true})
 	if err != nil {
 		return err
 	}

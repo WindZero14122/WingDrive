@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wingdrive/core.dart';
 import 'package:wingdrive/main.dart';
@@ -22,6 +23,11 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'limits') return {'Parallel': 3, 'UpKiB': 0, 'DownKiB': 0};
+    if (op == 'setLimits') {
+      mutation = options;
+      return tasks;
+    }
     if (op == 'jobs') return tasks.toList();
     if (const {
       'pause',
@@ -97,6 +103,65 @@ class Fake extends Core {
 }
 
 void main() {
+  testWidgets('close offers cancel, tray and pause before exit', (t) async {
+    final fake = Fake();
+    fake.tasks.add({
+      'Key': 'x',
+      'Family': '',
+      'Local': 'x',
+      'Path': 'x',
+      'Size': 100,
+      'Done': 55,
+      'State': 'running',
+      'Upload': false,
+    });
+    final messenger = t.binding.defaultBinaryMessenger;
+    for (final name in ['window_manager', 'wingdrive/tray']) {
+      final channel = MethodChannel(name);
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        fake.ops.add(call.method);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    }
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    final dynamic state = t.state(find.byType(Drive));
+    for (final label in ['取消', '后台继续', '暂停并退出']) {
+      state.onWindowClose();
+      await t.pumpAndSettle();
+      await t.tap(find.text(label));
+      await t.pumpAndSettle();
+      if (label == '取消') expect(fake.ops, isNot(contains('hide')));
+      if (label != '暂停并退出') expect(fake.ops, isNot(contains('pauseAll')));
+    }
+    expect(
+      fake.ops,
+      containsAllInOrder(['hide', 'pauseAll', 'setPreventClose', 'close']),
+    );
+    expect(fake.tasks.single['State'], 'paused');
+  });
+  testWidgets('transfer settings save chosen concurrency and rate', (t) async {
+    final fake = Fake();
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    Future<void> tap(Finder f) async {
+      await t.tap(f);
+      await t.pumpAndSettle();
+    }
+
+    await tap(find.text('传输设置'));
+    await tap(find.text('3 个任务').first);
+    await tap(find.text('2 个任务').last);
+    await tap(find.text('不限速').first);
+    await tap(find.text('256.0 KB/s').last);
+    await tap(find.text('保存'));
+    expect(fake.mutation?['Limits'], {
+      'Parallel': 2,
+      'UpKiB': 256,
+      'DownKiB': 0,
+    });
+  });
   testWidgets(
     'transfer controls, filters, narrow layout and discard confirmation',
     (t) async {

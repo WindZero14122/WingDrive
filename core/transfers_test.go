@@ -12,7 +12,33 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestSharedLimit(t *testing.T) {
+	var p pacer
+	p.set(10)
+	ctx := context.Background()
+	start := time.Now()
+	for range 3 {
+		n, err := p.take(ctx, 8192)
+		if n != 1024 || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	if time.Since(start) < 190*time.Millisecond {
+		t.Fatal("limit not applied")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := p.take(cancelled, 8192); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	p.set(0)
+	if n, err := p.take(ctx, 8192); err != nil || n != 8192 {
+		t.Fatal(n, err)
+	}
+}
 
 func TestResumeFile(t *testing.T) {
 	const text = "abcdefghijk"
@@ -74,6 +100,17 @@ func TestEncryptedQueue(t *testing.T) {
 	}
 	file := filepath.Join(t.TempDir(), "queue.dpapi")
 	q := &transferQueue{file: file}
+	legacy, err := cryptSession([]byte("[]"), true)
+	if err != nil || os.WriteFile(file, legacy, 0600) != nil || q.load() != nil || q.limits.Parallel != 3 {
+		t.Fatal("legacy restore")
+	}
+	l := limits{2, 256, 128}
+	if err := q.command(request{Op: "setLimits", Limits: l}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.command(request{Op: "setLimits", Limits: limits{9, 0, 0}}); err == nil {
+		t.Fatal("invalid limit")
+	}
 	spec := transferSpec{ID: "123", Path: "private.bin", Local: filepath.Join(t.TempDir(), "private.bin"), Size: 22}
 	if err := q.enqueue([]transferSpec{spec}); err != nil {
 		t.Fatal(err)
@@ -89,7 +126,7 @@ func TestEncryptedQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := &transferQueue{file: file}
-	if err = next.load(); err != nil || len(next.items) != 1 || next.items[0].Done != 3 || next.items[0].State != "paused" {
+	if err = next.load(); err != nil || next.limits != l || len(next.items) != 1 || next.items[0].Done != 3 || next.items[0].State != "paused" {
 		t.Fatal("restore", err)
 	}
 	if !errors.Is(next.logout(), errRunning) {

@@ -188,6 +188,9 @@ func TestPutDownloadAndDigest(t *testing.T) {
 	if err != nil || entry.Size() != 2 {
 		t.Fatalf("PutDigest() = %v, %v", entry, err)
 	}
+	if _, err := client.Put(context.Background(), "new.txt", strings.NewReader("bad"), 3, PutOptions{Exclusive: true}); !errors.Is(err, fs.ErrExist) {
+		t.Fatal("same size collision", err)
+	}
 	if _, err := client.Put(context.Background(), "new.txt", strings.NewReader("different"), 9, PutOptions{}); err == nil {
 		t.Fatal("Put accepted conflicting file without overwrite")
 	}

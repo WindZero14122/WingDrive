@@ -158,6 +158,9 @@ func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, opti
 		return nil, err
 	}
 	if existing, statErr := f.statContext(ctx, name); statErr == nil && !options.Overwrite {
+		if options.Exclusive {
+			return nil, fs.ErrExist
+		}
 		if existing.IsDir() {
 			return nil, fmt.Errorf("%s: destination is a directory", name)
 		}

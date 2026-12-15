@@ -19,6 +19,7 @@ import (
 )
 
 type request struct {
+	Limits                          limits
 	Tasks                           []transferSpec
 	ID                              string
 	Op, Family, Path, Local, Target string
@@ -168,7 +169,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		return nil, fs.ErrPermission
 	}
 	switch r.Op {
-	case "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll":
+	case "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits":
 		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {
