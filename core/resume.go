@@ -22,6 +22,9 @@ func (q *transferQueue) download(ctx context.Context, d *drive.FS, t *transfer) 
 	if e.IsDir() || e.ID() != t.ID || e.Size() != t.Size {
 		return drive.ErrChanged
 	}
+	if err := localParents(t, true); err != nil {
+		return err
+	}
 	digest := ""
 	if h, ok := e.(interface{ ContentMD5() string }); ok {
 		digest = h.ContentMD5()

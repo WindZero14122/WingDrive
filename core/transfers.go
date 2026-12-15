@@ -24,6 +24,8 @@ var errRunning = errors.New("active transfers")
 var errDuplicate = errors.New("duplicate destination")
 
 type transferSpec struct {
+	Dir                     bool
+	Root, Base              string
 	Upload                  bool
 	Family, Path, Local, ID string
 	Size                    int64
@@ -41,6 +43,7 @@ type transfer struct {
 	cancel     context.CancelFunc
 }
 type transferQueue struct {
+	mkdir       sync.Mutex
 	limits      limits
 	up, down    pacer
 	lock        *os.File
@@ -86,8 +89,11 @@ func (q *transferQueue) load() error {
 		if t.State != "done" && t.State != "failed" {
 			t.State = "paused"
 		}
-		if !t.Upload && t.State != "done" {
+		if !t.Upload && !t.Dir && t.State != "done" {
 			t.Done = 0
+			if localParents(t, false) != nil {
+				continue
+			}
 			if info, err := os.Lstat(t.part()); err == nil && info.Mode().IsRegular() {
 				t.Done = info.Size()
 			}
@@ -153,6 +159,18 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 		s.queue = q
 	}
 	q := s.queue
+	if r.Op == "enqueue" {
+		q.mu.Lock()
+		capacity := maxJobs - len(q.items)
+		q.mu.Unlock()
+		ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
+		defer cancel()
+		expanded, err := s.expand(ctx, r.Tasks, capacity)
+		if err != nil {
+			return nil, err
+		}
+		r.Tasks = expanded
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if r.Op == "limits" {
@@ -186,8 +204,8 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 	return views, nil
 }
 func (q *transferQueue) enqueue(specs []transferSpec) error {
-	if len(specs) == 0 || len(specs)+len(q.items) > 500 {
-		return errQueue
+	if len(specs) == 0 || len(specs)+len(q.items) > maxJobs {
+		return errFull
 	}
 	next := slices.Clone(q.items)
 	for _, spec := range specs {
@@ -197,14 +215,17 @@ func (q *transferQueue) enqueue(specs []transferSpec) error {
 		spec.Local = filepath.Clean(spec.Local)
 		t := &transfer{transferView: transferView{transferSpec: spec, State: "queued"}}
 		if t.Upload {
-			info, err := os.Stat(t.Local)
+			info, err := os.Lstat(t.Local)
 			if err != nil {
 				return err
 			}
-			if !info.Mode().IsRegular() || !validLeaf(filepath.Base(t.Local)) {
+			if info.IsDir() != t.Dir || !t.Dir && !info.Mode().IsRegular() || !validLeaf(filepath.Base(t.Local)) {
 				return fs.ErrInvalid
 			}
 			t.Size = info.Size()
+			if t.Dir {
+				t.Size = 0
+			}
 			t.Modified = info.ModTime().UnixNano()
 		} else if t.ID == "" || t.Path == "." {
 			return fs.ErrInvalid
@@ -312,6 +333,15 @@ func (q *transferQueue) command(r request) error {
 	return fs.ErrNotExist
 }
 func removePart(t *transfer) error {
+	if t.Dir {
+		return nil
+	}
+	if err := localParents(t, false); err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errUnsafeTree) {
+			return nil
+		}
+		return err
+	}
 	info, err := os.Lstat(t.part())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -366,6 +396,9 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		d, err = c.Family(ctx, t.Family)
 	}
 	if err == nil {
+		err = q.prepareFolder(ctx, d, t)
+	}
+	if err == nil && !t.Dir {
 		if t.Upload {
 			err = q.upload(ctx, d, t)
 		} else {
@@ -392,6 +425,8 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 }
 func transferMessage(err error) string {
 	switch {
+	case errors.Is(err, errUnsafeTree):
+		return "目录包含链接或不安全的名称，已停止传输"
 	case errors.Is(err, fs.ErrExist):
 		return "目标已存在，未覆盖"
 	case errors.Is(err, app.ErrRange):
@@ -409,11 +444,11 @@ func transferMessage(err error) string {
 	}
 }
 func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) error {
-	info, err := os.Stat(t.Local)
+	info, err := os.Lstat(t.Local)
 	if err != nil {
 		return err
 	}
-	if info.Size() != t.Size || info.ModTime().UnixNano() != t.Modified {
+	if !info.Mode().IsRegular() || info.Size() != t.Size || info.ModTime().UnixNano() != t.Modified {
 		return app.ErrSourceChanged
 	}
 	dest := path.Join(t.Path, filepath.Base(t.Local))

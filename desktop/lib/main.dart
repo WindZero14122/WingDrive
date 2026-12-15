@@ -87,7 +87,13 @@ String child(String parent, String name) =>
     parent == '.' ? name : '$parent/$name';
 
 class Drive extends StatefulWidget {
-  const Drive({super.key, this.createCore = Core.new, this.native = false});
+  const Drive({
+    super.key,
+    this.createCore = Core.new,
+    this.native = false,
+    this.pickDirectory = getDirectoryPath,
+  });
+  final Future<String?> Function({String? confirmButtonText}) pickDirectory;
   final bool native;
   final Core Function() createCore;
   @override
@@ -636,10 +642,35 @@ class _DriveState extends State<Drive> with WindowListener {
                     ),
                     child: Row(
                       children: [
-                        FilledButton.icon(
-                          onPressed: busy ? null : () => run('正在上传', upload),
-                          icon: const Icon(Icons.upload),
-                          label: const Text('上传'),
+                        MenuAnchor(
+                          menuChildren: [
+                            MenuItemButton(
+                              leadingIcon: const Icon(Icons.upload_file),
+                              onPressed: () => run('正在上传', upload),
+                              child: const Text('上传文件'),
+                            ),
+                            MenuItemButton(
+                              leadingIcon: const Icon(
+                                Icons.drive_folder_upload_outlined,
+                              ),
+                              onPressed: () => run('正在扫描文件夹', uploadFolder),
+                              child: const Text('上传文件夹'),
+                            ),
+                          ],
+                          builder: (_, menu, _) => FilledButton.icon(
+                            onPressed: busy
+                                ? null
+                                : () =>
+                                      menu.isOpen ? menu.close() : menu.open(),
+                            icon: const Icon(Icons.upload),
+                            label: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text('上传'),
+                                Icon(Icons.arrow_drop_down, size: 18),
+                              ],
+                            ),
+                          ),
                         ),
                         IconButton(
                           tooltip: '新建文件夹',

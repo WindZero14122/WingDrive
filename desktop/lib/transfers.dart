@@ -188,20 +188,41 @@ extension Transfers on _DriveState {
     'Path': child(path, e['Name']),
     'Local': local,
     'ID': e['ID'],
-    'Size': e['Size'],
+    'Size': e['Dir'] == true ? 0 : e['Size'],
+    'Dir': e['Dir'] == true,
   };
+  Future<void> uploadFolder() async {
+    final folder = await widget.pickDirectory(confirmButtonText: '上传此文件夹');
+    if (folder == null || !mounted) return;
+    await enqueue([
+      {
+        'Upload': true,
+        'Dir': true,
+        'Family': family,
+        'Path': path,
+        'Local': folder,
+      },
+    ]);
+  }
+
   Future<void> uploadFiles(List<XFile> files) async {
     if (!mounted || files.isEmpty) return;
-    if (files.any((f) => f is DropItemDirectory)) throw '请直接选择文件上传，暂不支持拖入文件夹';
     await enqueue([
       for (final f in files)
-        {'Upload': true, 'Family': family, 'Path': path, 'Local': f.path},
+        {
+          'Upload': true,
+          'Dir': f is DropItemDirectory,
+          'Family': family,
+          'Path': path,
+          'Local': f.path,
+        },
     ]);
   }
 
   Future<void> downloadFiles(List<Map> items) async {
-    if (items.length == 1) return download(items.single['Name']);
-    final dir = await getDirectoryPath();
+    if (items.length == 1 && !items.single['Dir'])
+      return download(items.single['Name']);
+    final dir = await widget.pickDirectory();
     if (dir == null || !mounted) return;
     final invalid = RegExp(
       r'[<>:"/\\|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
@@ -217,8 +238,11 @@ extension Transfers on _DriveState {
   Future<void> enqueue(List<Map<String, dynamic>> tasks) async {
     final result = await core!.call('enqueue', options: {'Tasks': tasks});
     if (!mounted) return;
+    final known = jobs.map((j) => j['Key']).toSet();
     applyJobs(result);
-    notice('已加入传输中心，共 ${tasks.length} 项');
+    notice(
+      '已加入传输中心，共 ${jobs.where((j) => !known.contains(j['Key'])).length} 项',
+    );
   }
 
   void applyJobs(List result, {bool initial = false}) {
@@ -269,6 +293,8 @@ extension Transfers on _DriveState {
       if (j['Upload']) {
         quota.remove(j['Family']);
         pendingRefresh.add((j['Family'] as String, j['Path'] as String));
+        if ((j['Base'] ?? '') != '')
+          pendingRefresh.add((j['Family'] as String, j['Base'] as String));
       }
     }
     update(() {
@@ -502,7 +528,11 @@ extension Transfers on _DriveState {
       child: Row(
         children: [
           Icon(
-            upload ? Icons.upload_outlined : Icons.download_outlined,
+            j['Dir'] == true
+                ? Icons.folder_outlined
+                : upload
+                ? Icons.upload_outlined
+                : Icons.download_outlined,
             color: colors.primary,
           ),
           const SizedBox(width: 12),

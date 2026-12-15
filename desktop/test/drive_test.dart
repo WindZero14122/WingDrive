@@ -52,6 +52,7 @@ class Fake extends Core {
       return tasks.toList();
     }
     if (options.isNotEmpty) mutation = options;
+    if (op == 'enqueue') return tasks;
     if (op == 'text') return {'text': '预览文字', 'truncated': true};
     if (op == 'image' || op == 'thumb')
       return 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mNkAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
@@ -103,6 +104,42 @@ class Fake extends Core {
 }
 
 void main() {
+  testWidgets(
+    'folder upload menu and mixed selection download retain directory IDs',
+    (t) async {
+      final fake = Fake();
+      await t.pumpWidget(
+        MaterialApp(
+          home: Drive(
+            createCore: () => fake,
+            pickDirectory: ({String? confirmButtonText}) async => r'C:\Tree',
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      Future<void> tap(Finder f) async {
+        await t.tap(f);
+        await t.pumpAndSettle();
+      }
+
+      await tap(find.text('上传'));
+      await tap(find.text('上传文件夹'));
+      expect(fake.mutation!['Tasks'].single, {
+        'Upload': true,
+        'Dir': true,
+        'Path': '.',
+        'Family': '',
+        'Local': r'C:\Tree',
+      });
+      await tap(find.byType(Checkbox).first);
+      await tap(find.byTooltip('更多操作'));
+      await tap(find.text('下载'));
+      final tasks = fake.mutation!['Tasks'] as List;
+      expect(tasks, hasLength(2));
+      expect(tasks.firstWhere((j) => j['Dir'])['ID'], '1');
+      expect(tasks.firstWhere((j) => !j['Dir'])['Local'], r'C:\Tree\notes.txt');
+    },
+  );
   testWidgets('close offers cancel, tray and pause before exit', (t) async {
     final fake = Fake();
     fake.tasks.add({

@@ -371,7 +371,6 @@ extension Explorer on _DriveState {
     'preview' => selected.length == 1 && previewKind(chosen.single) != null,
     'path' => true,
     'info' || 'rename' => selected.length == 1,
-    'download' => selected.isNotEmpty && chosen.every((e) => !e['Dir']),
     _ => selected.isNotEmpty,
   };
   Iterable<Widget> actionButtons() sync* {

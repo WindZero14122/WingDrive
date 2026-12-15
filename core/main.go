@@ -73,6 +73,10 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, errFull):
+				message = "传输记录最多 500 项，请清除已完成记录或分批添加"
+			case errors.Is(err, errUnsafeTree):
+				message = "目录包含链接、重名或 Windows 不支持的名称，未添加本批任务"
 			case errors.Is(err, errQueue):
 				message = "传输记录无法读取或保存，请检查磁盘和其他客户端窗口"
 			case errors.Is(err, errRunning):
