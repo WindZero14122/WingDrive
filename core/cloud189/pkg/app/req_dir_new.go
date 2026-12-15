@@ -1,0 +1,60 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"path"
+
+	pkg "github.com/gowsp/cloud189/pkg/drive"
+)
+
+type makeDirResp struct {
+	ResCode    int    `json:"res_code,omitempty"`
+	ResMessage string `json:"res_message,omitempty"`
+
+	Folder *folder
+}
+
+func (r *makeDirResp) Error() error {
+	if r.ResCode == 0 {
+		return nil
+	}
+	return errors.New(r.ResMessage)
+}
+
+func (r *makeDirResp) UnmarshalJSON(b []byte) error {
+	resp := &struct {
+		ResCode    int    `json:"res_code,omitempty"`
+		ResMessage string `json:"res_message,omitempty"`
+	}{}
+	if err := json.Unmarshal(b, &resp); err != nil {
+		return err
+	}
+	r.ResCode = resp.ResCode
+	r.ResMessage = resp.ResMessage
+	if resp.ResCode != 0 {
+		return nil
+	}
+	var folder folder
+	if err := json.Unmarshal(b, &folder); err != nil {
+		return err
+	}
+	r.Folder = &folder
+	return nil
+}
+
+func (c *Client) mkdir(ctx context.Context, parent pkg.Entry, name string) (pkg.Entry, error) {
+	var result makeDirResp
+	dir, base := path.Split(name)
+	params := url.Values{"folderName": {base}, "relativePath": {dir}, "parentFolderId": {parent.ID()}}
+	err := c.invoker.PostContext(ctx, "/createFolder.action", params, &result)
+	if err != nil {
+		return nil, err
+	}
+	if err = result.Error(); err != nil {
+		return nil, err
+	}
+	return result.Folder, nil
+}

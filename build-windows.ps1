@@ -1,0 +1,34 @@
+param([string]$VcVars)
+$ErrorActionPreference='Stop'
+Set-Location $PSScriptRoot
+if(Test-Path .work/go/bin/go.exe){
+    $env:Path="$PWD\.work\go\bin;$env:Path"
+    $env:GOCACHE="$PWD\.work\gocache"
+}
+if(Test-Path .work/flutter/bin/flutter.bat){
+    $env:Path="$PWD\.work\flutter\bin;$env:Path"
+    $env:PUB_CACHE="$PWD\.work\pub"
+}
+go -C core build -trimpath -o ../desktop/windows/wing-core.exe .
+if($LASTEXITCODE){throw 'Go build failed'}
+Push-Location desktop
+try {
+    flutter pub get
+    if($LASTEXITCODE){throw 'pub get failed'}
+    if(!$VcVars){
+        flutter build windows --release --no-pub
+    }else{
+        # Flutter generates plugin links and config before Visual Studio detection.
+        $output=flutter build windows --release --config-only --no-pub 2>&1
+        if($LASTEXITCODE -and "$output" -notmatch 'Unable to find suitable Visual Studio'){throw "$output"}
+        if(!(Test-Path windows/flutter/ephemeral/generated_config.cmake)){throw 'Missing Flutter config'}
+        $env:WING_VCVARS=(Resolve-Path -LiteralPath $VcVars).Path
+        cmd.exe /d /c 'call "%WING_VCVARS%" && cmake -S windows -B build/ninja -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=build/windows/x64/runner/Release && cmake --build build/ninja --target install'
+    }
+    if($LASTEXITCODE){throw 'Windows build failed'}
+    $dest='build/windows/x64/runner/Release'
+    Copy-Item ../LICENSE "$dest/LICENSE.txt"
+    Copy-Item ../core/cloud189/LICENSE "$dest/cloud189-LICENSE.txt"
+    New-Item -Force -ItemType Directory ../dist | Out-Null
+    Compress-Archive "$dest/*" ../dist/WingDrive-windows-x64.zip -Force
+}finally{Pop-Location}

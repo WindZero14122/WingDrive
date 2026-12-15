@@ -1,0 +1,14 @@
+name: wingdrive
+publish_to: none
+version: 0.1.1+2
+environment:
+  sdk: ^3.8.0
+dependencies:
+  flutter:
+    sdk: flutter
+  file_selector: ^1.0.3
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true

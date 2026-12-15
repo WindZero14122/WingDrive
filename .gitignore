@@ -1,4 +1,8 @@
 # Binaries for programs and plugins
+/.work/
+/desktop/build/
+/desktop/.dart_tool/
+/desktop/.flutter-plugins-dependencies
 *.exe
 *.dll
 *.so
