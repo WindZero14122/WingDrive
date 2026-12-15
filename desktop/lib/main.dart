@@ -1,28 +1,65 @@
 import 'package:flutter/material.dart';
 import 'package:file_selector/file_selector.dart';
 import 'core.dart';
+import 'package:flutter/services.dart';
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:window_manager/window_manager.dart';
+part 'explorer.dart';
 
-void main() => runApp(
-  MaterialApp(
-    debugShowCheckedModeBanner: false,
-    title: 'WingDrive',
-    theme: ThemeData(
-      fontFamily: 'Microsoft YaHei UI',
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: blue,
-        primary: blue,
-        surface: Colors.white,
-      ),
-      scaffoldBackgroundColor: Colors.white,
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await windowManager.ensureInitialized();
+  await windowManager.setMinimumSize(const Size(420, 420));
+  await windowManager.setTitleBarStyle(
+    TitleBarStyle.hidden,
+    windowButtonVisibility: false,
+  );
+  runApp(
+    MaterialApp(
+      darkTheme: ThemeData(
+        fontFamily: 'Microsoft YaHei UI',
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: blue,
+          brightness: Brightness.dark,
         ),
       ),
+      builder: (context, body) => Material(
+        child: Column(
+          children: [
+            SizedBox(
+              height: 32,
+              child: WindowCaption(
+                brightness: Theme.of(context).brightness,
+                title: const Text('WingDrive'),
+              ),
+            ),
+            Expanded(child: body!),
+          ],
+        ),
+      ),
+      debugShowCheckedModeBanner: false,
+      title: 'WingDrive',
+      theme: ThemeData(
+        fontFamily: 'Microsoft YaHei UI',
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: blue,
+          primary: blue,
+          surface: Colors.white,
+        ),
+        scaffoldBackgroundColor: Colors.white,
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(6),
+            ),
+          ),
+        ),
+      ),
+      home: const Drive(native: true),
     ),
-    home: const Drive(),
-  ),
-);
+  );
+}
+
 const blue = Color(0xff1264c4),
     ink = Color(0xff192737),
     muted = Color(0xff586879),
@@ -42,7 +79,8 @@ String child(String parent, String name) =>
     parent == '.' ? name : '$parent/$name';
 
 class Drive extends StatefulWidget {
-  const Drive({super.key, this.createCore = Core.new});
+  const Drive({super.key, this.createCore = Core.new, this.native = false});
+  final bool native;
   final Core Function() createCore;
   @override
   State<Drive> createState() => _DriveState();
@@ -55,6 +93,14 @@ class _DriveState extends State<Drive> {
   String family = '', path = '.', filter = '', activity = '';
   final spaces = {'': '个人云'};
   List rows = [];
+  final selected = <String>{}, quota = <String, String>{};
+  final back = <(String, String)>[], forward = <(String, String)>[];
+  final filesFocus = FocusNode();
+  String? anchor;
+  String sortKey = 'Name';
+  bool ascending = true, grid = false, dragging = false;
+  double sizeWidth = 110;
+  void update(VoidCallback fn) => setState(fn);
   @override
   void initState() {
     super.initState();
@@ -63,6 +109,7 @@ class _DriveState extends State<Drive> {
 
   @override
   void dispose() {
+    filesFocus.dispose();
     core?.close();
     super.dispose();
   }
@@ -83,6 +130,10 @@ class _DriveState extends State<Drive> {
       qr = error = null;
       spaces.removeWhere((id, _) => id != '');
       rows = [];
+      clearSelection();
+      back.clear();
+      forward.clear();
+      quota.clear();
       family = '';
       path = '.';
       filter = '';
@@ -147,7 +198,7 @@ class _DriveState extends State<Drive> {
     });
   }
 
-  Future<void> load(String id, String dir) async {
+  Future<void> load(String id, String dir, {int step = 0}) async {
     final list = await core!.call('list', family: id, path: dir) as List;
     list.sort(
       (a, b) => a['Dir'] == b['Dir']
@@ -158,20 +209,43 @@ class _DriveState extends State<Drive> {
     );
     if (mounted)
       setState(() {
-        if (id != family || path != dir) filter = '';
+        if (id != family || path != dir) {
+          filter = '';
+          if (step < 0) {
+            back.removeLast();
+            forward.add((family, path));
+          } else {
+            back.add((family, path));
+            if (step == 0) {
+              forward.clear();
+            } else {
+              forward.removeLast();
+            }
+          }
+        }
+        clearSelection();
         family = id;
         path = dir;
         rows = list;
       });
+    if (mounted && (!quota.containsKey(id) || dir == '.')) {
+      try {
+        final space = await core!.call('space', family: id);
+        if (mounted && space is Map && space['capacity'] != null) {
+          setState(
+            () => quota[id] =
+                '可用 ${sizeText(space['available'] ?? 0)} / ${sizeText(space['capacity'])}',
+          );
+        }
+      } catch (_) {
+        /* Quota is optional. */
+      }
+    }
   }
 
   void open(String id, String dir) => run('正在读取文件', () => load(id, dir));
   Future<void> upload() async {
-    final file = await openFile();
-    if (file == null || !mounted) return;
-    await core!.call('upload', path: path, family: family, local: file.path);
-    await load(family, path);
-    if (mounted) notice('已上传 ${file.name}');
+    await uploadFiles(await openFiles());
   }
 
   void notice(String text) =>
@@ -190,8 +264,8 @@ class _DriveState extends State<Drive> {
     if (mounted) notice('已下载到 ${target.path}');
   }
 
-  Future<void> mkdir() async {
-    String value = '';
+  Future<void> mkdir([Map? entry]) async {
+    String value = entry?['Name'] ?? '';
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -202,12 +276,13 @@ class _DriveState extends State<Drive> {
               value != '..' &&
               !value.contains(RegExp(r'[<>:"/\\|?*]'));
           return AlertDialog(
-            title: const Text('新建文件夹'),
-            content: TextField(
+            title: Text(entry == null ? '新建文件夹' : '重命名'),
+            content: TextFormField(
+              initialValue: value,
               autofocus: true,
               maxLength: 128,
               onChanged: (v) => update(() => value = v.trim()),
-              onSubmitted: (_) {
+              onFieldSubmitted: (_) {
                 if (ok) Navigator.pop(ctx, value);
               },
             ),
@@ -218,7 +293,7 @@ class _DriveState extends State<Drive> {
               ),
               FilledButton(
                 onPressed: ok ? () => Navigator.pop(ctx, value) : null,
-                child: const Text('创建'),
+                child: Text(entry == null ? '创建' : '确定'),
               ),
             ],
           );
@@ -226,6 +301,11 @@ class _DriveState extends State<Drive> {
       ),
     );
     if (name == null || !mounted) return;
+    if (entry != null) {
+      if (name == entry['Name']) return;
+      await mutate('rename', [entry], target: name);
+      return;
+    }
     await core!.call('mkdir', path: child(path, name), family: family);
     await load(family, path);
   }
@@ -241,7 +321,6 @@ class _DriveState extends State<Drive> {
           fontFamily: 'Segoe UI',
           fontSize: 22,
           fontWeight: FontWeight.w700,
-          color: ink,
         ),
       ),
     ],
@@ -294,15 +373,21 @@ class _DriveState extends State<Drive> {
   Widget build(BuildContext context) {
     if (!signed) return Scaffold(body: signIn());
     final wide = MediaQuery.sizeOf(context).width >= 780;
-    final visible = rows
-        .where(
-          (e) =>
-              e['Name'].toString().toLowerCase().contains(filter.toLowerCase()),
-        )
-        .toList();
+    final colors = Theme.of(context).colorScheme;
+    final visible =
+        rows
+            .where(
+              (e) => e['Name'].toString().toLowerCase().contains(
+                filter.toLowerCase(),
+              ),
+            )
+            .toList()
+          ..sort(compareEntries);
     final parts = path == '.' ? <String>[] : path.split('/');
     final sidebar = Material(
-      color: wash,
+      color: colors.brightness == Brightness.dark
+          ? colors.surfaceContainer
+          : wash,
       child: SafeArea(
         child: Column(
           children: [
@@ -320,7 +405,7 @@ class _DriveState extends State<Drive> {
                         borderRadius: BorderRadius.circular(6),
                       ),
                       selected: s.key == family,
-                      selectedTileColor: const Color(0xffdfebfc),
+                      selectedTileColor: colors.primaryContainer,
                       leading: Icon(
                         s.key.isEmpty
                             ? Icons.cloud_outlined
@@ -365,6 +450,25 @@ class _DriveState extends State<Drive> {
                   child: Row(
                     children: [
                       if (!wide) const DrawerButton(),
+                      for (final stack in [back, forward])
+                        IconButton(
+                          tooltip: stack == back ? '后退' : '前进',
+                          onPressed: busy || stack.isEmpty
+                              ? null
+                              : () => run(
+                                  '正在读取文件',
+                                  () => load(
+                                    stack.last.$1,
+                                    stack.last.$2,
+                                    step: stack == back ? -1 : 1,
+                                  ),
+                                ),
+                          icon: Icon(
+                            stack == back
+                                ? Icons.arrow_back
+                                : Icons.arrow_forward,
+                          ),
+                        ),
                       IconButton(
                         tooltip: '上一级',
                         onPressed: busy || parts.isEmpty
@@ -430,14 +534,29 @@ class _DriveState extends State<Drive> {
                         onPressed: busy ? null : () => run('正在创建文件夹', mkdir),
                         icon: const Icon(Icons.create_new_folder_outlined),
                       ),
-                      const Spacer(),
-                      Flexible(
-                        flex: 5,
+                      if (wide) ...actionButtons(),
+                      IconButton(
+                        tooltip: grid ? '列表视图' : '网格视图',
+                        onPressed: () => setState(() => grid = !grid),
+                        icon: Icon(
+                          grid ? Icons.view_list_outlined : Icons.grid_view,
+                        ),
+                      ),
+                      PopupMenuButton<String>(
+                        tooltip: '更多操作',
+                        enabled: !busy,
+                        itemBuilder: (_) => menuItems(),
+                        onSelected: perform,
+                      ),
+                      Expanded(
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(maxWidth: 270),
                           child: TextField(
                             key: ValueKey((family, path)),
-                            onChanged: (v) => setState(() => filter = v),
+                            onChanged: (v) => setState(() {
+                              filter = v;
+                              clearSelection();
+                            }),
                             decoration: const InputDecoration(
                               isDense: true,
                               prefixIcon: Icon(Icons.search),
@@ -463,115 +582,18 @@ class _DriveState extends State<Drive> {
                   height: 2,
                   child: busy ? const LinearProgressIndicator() : null,
                 ),
-                Container(
-                  color: wash,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 18,
-                    vertical: 10,
-                  ),
-                  child: Row(
-                    children: [
-                      const Expanded(child: Text('名称')),
-                      if (wide) ...[
-                        const SizedBox(width: 110, child: Text('大小')),
-                        const SizedBox(width: 200, child: Text('修改时间')),
-                      ],
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: visible.isEmpty
-                      ? Center(
-                          child: Text(
-                            busy
-                                ? activity
-                                : filter.isNotEmpty
-                                ? '没有匹配的文件'
-                                : error != null
-                                ? '未能读取文件'
-                                : '文件夹为空',
-                          ),
-                        )
-                      : ListView.builder(
-                          key: ValueKey((family, path)),
-                          itemCount: visible.length,
-                          itemBuilder: (_, i) {
-                            final e = visible[i];
-                            final String name = e['Name'];
-                            final bool dir = e['Dir'];
-                            return InkWell(
-                              onTap: busy
-                                  ? null
-                                  : () => dir
-                                        ? open(family, child(path, name))
-                                        : run(
-                                            '正在下载 $name',
-                                            () => download(name),
-                                          ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 18,
-                                  vertical: 13,
-                                ),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      dir
-                                          ? Icons.folder
-                                          : Icons.insert_drive_file_outlined,
-                                      color: dir
-                                          ? const Color(0xffe5a729)
-                                          : blue,
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Tooltip(
-                                        message: name,
-                                        child: Text(
-                                          name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ),
-                                    ),
-                                    if (wide) ...[
-                                      SizedBox(
-                                        width: 110,
-                                        child: Text(
-                                          dir ? '' : sizeText(e['Size']),
-                                        ),
-                                      ),
-                                      SizedBox(
-                                        width: 180,
-                                        child: Text(e['Modified']),
-                                      ),
-                                    ],
-                                    Icon(
-                                      dir
-                                          ? Icons.chevron_right
-                                          : Icons.download_outlined,
-                                      size: 20,
-                                      color: muted,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                ),
+                Expanded(child: filePanel(visible, wide)),
                 const Divider(height: 1),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      busy ? activity : '${visible.length} 项',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: muted),
-                    ),
+                ListTile(
+                  dense: true,
+                  title: Text(
+                    busy
+                        ? activity
+                        : '${visible.length} 项    已选 ${selected.length} 项',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
+                  trailing: wide ? Text(quota[family] ?? '') : null,
                 ),
               ],
             ),

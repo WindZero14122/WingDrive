@@ -51,6 +51,7 @@ class Core {
     String family = '',
     String path = '.',
     String? local,
+    Map<String, dynamic> options = const {},
     void Function(String)? onCode,
   }) {
     if (_closed || _process == null) throw '连接已关闭，请重新登录';
@@ -59,7 +60,7 @@ class Core {
     final pending = _pending = Completer<dynamic>();
     _process!.stdin.add(
       utf8.encode(
-        '${jsonEncode({'op': op, 'family': family, 'path': path, 'local': local})}\n',
+        '${jsonEncode({...options, 'op': op, 'family': family, 'path': path, 'local': local})}\n',
       ),
     );
     return pending.future;
