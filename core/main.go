@@ -22,6 +22,7 @@ type request struct {
 	Op, Family, Path, Local, Target string
 	TargetFamily                    *string
 	Selected                        []drive.Selection
+	Pins                            []location
 }
 type item struct {
 	ID       string
@@ -68,6 +69,8 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, errPins):
+				message = "收藏未保存，请检查是否在其他窗口更改了登录状态或收藏，并重启客户端"
 			case errors.Is(err, drive.ErrChanged):
 				message = "文件已变化，请刷新后重新选择"
 			case errors.Is(err, fs.ErrInvalid):
@@ -99,6 +102,7 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 func (s *session) run(parent context.Context, r request) (any, error) {
 	timeout := 45 * time.Second
 	if r.Op == "login" {
+		s.store.pins = nil
 		timeout = 2 * time.Minute
 	}
 	if r.Op == "upload" || r.Op == "download" {
@@ -139,6 +143,12 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	}
 	if s.client == nil {
 		return nil, fs.ErrPermission
+	}
+	if r.Op == "pins" {
+		return s.store.pins, nil
+	}
+	if r.Op == "savePins" {
+		return nil, s.savePins(r.Pins)
 	}
 	if r.Op == "families" {
 		return s.client.Families(ctx)

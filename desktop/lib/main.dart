@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:window_manager/window_manager.dart';
 part 'explorer.dart';
+part 'places.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -95,7 +96,9 @@ class _DriveState extends State<Drive> {
   List rows = [];
   final selected = <String>{}, quota = <String, String>{};
   final back = <(String, String)>[], forward = <(String, String)>[];
+  final pins = <Place>[], recent = <Place>[];
   final filesFocus = FocusNode();
+  final query = TextEditingController();
   String? anchor;
   String sortKey = 'Name';
   bool ascending = true, grid = false, dragging = false;
@@ -110,12 +113,34 @@ class _DriveState extends State<Drive> {
   @override
   void dispose() {
     filesFocus.dispose();
+    query.dispose();
     core?.close();
     super.dispose();
   }
 
   Future<void> logout() async {
     if (busy) return;
+    if (pins.isNotEmpty) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('退出登录？'),
+          content: Text('本机保存的 ${pins.length} 个收藏位置将被清除。云盘里的文件不会被删除。'),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确认退出'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
     await run('正在退出登录', () async {
       await core!.call('logout');
       if (mounted) login();
@@ -132,6 +157,9 @@ class _DriveState extends State<Drive> {
       rows = [];
       clearSelection();
       back.clear();
+      pins.clear();
+      recent.clear();
+      query.clear();
       forward.clear();
       quota.clear();
       family = '';
@@ -157,6 +185,13 @@ class _DriveState extends State<Drive> {
         qr = null;
       });
       await run('正在读取云盘', () async {
+        final stored = await c.call('pins') as List? ?? [];
+        if (!mounted || core != c) return;
+        pins.addAll(
+          stored.map<Place>(
+            (e) => (e['Family'] as String, e['Path'] as String),
+          ),
+        );
         await load('', '.');
         await families();
       });
@@ -211,6 +246,7 @@ class _DriveState extends State<Drive> {
       setState(() {
         if (id != family || path != dir) {
           filter = '';
+          query.clear();
           if (step < 0) {
             back.removeLast();
             forward.add((family, path));
@@ -227,6 +263,11 @@ class _DriveState extends State<Drive> {
         family = id;
         path = dir;
         rows = list;
+        if (dir != '.') {
+          recent.remove((id, dir));
+          recent.insert(0, (id, dir));
+          if (recent.length > 8) recent.removeLast();
+        }
       });
     if (mounted && (!quota.containsKey(id) || dir == '.')) {
       try {
@@ -248,8 +289,18 @@ class _DriveState extends State<Drive> {
     await uploadFiles(await openFiles());
   }
 
-  void notice(String text) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  void notice(String text) {
+    final wide = MediaQuery.sizeOf(context).width >= 780;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        margin: EdgeInsets.fromLTRB(wide ? 220 : 12, 0, 12, 12),
+        showCloseIcon: true,
+        content: Text(text, maxLines: 3, overflow: TextOverflow.ellipsis),
+      ),
+    );
+  }
+
   Future<void> download(String name) async {
     final target = await getSaveLocation(
       suggestedName: name.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_'),
@@ -404,7 +455,7 @@ class _DriveState extends State<Drive> {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(6),
                       ),
-                      selected: s.key == family,
+                      selected: s.key == family && path == '.',
                       selectedTileColor: colors.primaryContainer,
                       leading: Icon(
                         s.key.isEmpty
@@ -424,6 +475,7 @@ class _DriveState extends State<Drive> {
                     title: const Text('刷新家庭云'),
                     onTap: () => run('正在读取家庭云', families),
                   ),
+                  ...places(wide),
                 ],
               ),
             ),
@@ -509,6 +561,7 @@ class _DriveState extends State<Drive> {
                           ),
                         ),
                       ),
+                      if (path != '.') pinButton((family, path)),
                       IconButton(
                         tooltip: '刷新',
                         onPressed: busy ? null : () => open(family, path),
@@ -534,7 +587,8 @@ class _DriveState extends State<Drive> {
                         onPressed: busy ? null : () => run('正在创建文件夹', mkdir),
                         icon: const Icon(Icons.create_new_folder_outlined),
                       ),
-                      if (wide) ...actionButtons(),
+                      if (MediaQuery.sizeOf(context).width >= 960)
+                        ...actionButtons(),
                       IconButton(
                         tooltip: grid ? '列表视图' : '网格视图',
                         onPressed: () => setState(() => grid = !grid),
@@ -552,14 +606,22 @@ class _DriveState extends State<Drive> {
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(maxWidth: 270),
                           child: TextField(
+                            controller: query,
                             key: ValueKey((family, path)),
                             onChanged: (v) => setState(() {
                               filter = v;
                               clearSelection();
                             }),
-                            decoration: const InputDecoration(
+                            onSubmitted: (_) => searchTree(),
+                            decoration: InputDecoration(
                               isDense: true,
-                              prefixIcon: Icon(Icons.search),
+                              prefixIcon: IconButton(
+                                tooltip: '搜索此处及子文件夹',
+                                onPressed: busy || filter.trim().isEmpty
+                                    ? null
+                                    : searchTree,
+                                icon: const Icon(Icons.manage_search),
+                              ),
                               hintText: '搜索当前目录',
                               border: OutlineInputBorder(),
                             ),

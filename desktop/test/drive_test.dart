@@ -7,6 +7,7 @@ class Fake extends Core {
   final ops = <String>[];
   Map<String, dynamic>? mutation;
   bool saved = true;
+  List pins = [];
   @override
   Future<void> start() async {}
   @override
@@ -19,6 +20,11 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'pins') return pins;
+    if (op == 'savePins') {
+      pins = options['pins'];
+      return null;
+    }
     if (options.isNotEmpty) mutation = options;
     if (op == 'restore') return saved;
     if (op == 'logout') saved = false;
@@ -31,7 +37,7 @@ class Fake extends Core {
       return [
         {
           'ID': '2',
-          'Name': 'notes.txt',
+          'Name': path == '.' ? 'notes.txt' : 'inside.txt',
           'Dir': false,
           'Size': 8,
           'Modified': '2026-12-15 12:10',
@@ -52,6 +58,90 @@ class Fake extends Core {
 }
 
 void main() {
+  Future<Fake> boot(WidgetTester t, {List pins = const []}) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(1100, 680);
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final fake = Fake()..pins = pins;
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    return fake;
+  }
+
+  testWidgets(
+    'rename updates nested pins only on the active drive and logout can be cancelled',
+    (t) async {
+      final fake = await boot(
+        t,
+        pins: [
+          {'Family': '', 'Path': '工作资料/项目'},
+          {'Family': '12', 'Path': '工作资料/项目'},
+        ],
+      );
+      await t.tap(find.byType(Checkbox).at(1));
+      await t.pump(const Duration(milliseconds: 400));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('重命名'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
+      await t.enterText(find.byType(TextFormField), '归档');
+      await t.pump();
+      await t.tap(find.text('确定'));
+      await t.pumpAndSettle();
+      expect(fake.pins, [
+        {'Family': '', 'Path': '归档/项目'},
+        {'Family': '12', 'Path': '工作资料/项目'},
+      ]);
+      await t.tap(find.text('退出登录'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(fake.ops, isNot(contains('logout')));
+    },
+  );
+  testWidgets('pin, reopen from sidebar, unpin and clear recent folders', (
+    t,
+  ) async {
+    final fake = await boot(t);
+    await t.tap(find.byTooltip('打开'));
+    await t.pump(const Duration(milliseconds: 400));
+    await t.pumpAndSettle();
+    expect(find.text('inside.txt'), findsOneWidget);
+    await t.tap(find.byTooltip('收藏当前文件夹'));
+    await t.pumpAndSettle();
+    expect(fake.pins, [
+      {'Family': '', 'Path': '工作资料'},
+    ]);
+    await t.tap(find.byTooltip('上一级'));
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('个人云:/工作资料'));
+    await t.pumpAndSettle();
+    expect(find.text('inside.txt'), findsOneWidget);
+    await t.tap(find.byTooltip('取消收藏').first);
+    await t.pumpAndSettle();
+    expect(fake.pins, isEmpty);
+    await t.tap(find.byTooltip('清空最近访问'));
+    await t.pumpAndSettle();
+    expect(find.text('最近访问'), findsNothing);
+  });
+  testWidgets('recursive result opens its parent and selects only that file', (
+    t,
+  ) async {
+    await boot(t);
+    await t.enterText(find.byType(TextField), 'INSIDE');
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('搜索此处及子文件夹'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    await t.tap(find.text('inside.txt'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('已选 1 项'), findsOneWidget);
+    expect(
+      t.widget<TextField>(find.byType(TextField)).controller!.text,
+      isEmpty,
+    );
+  });
   testWidgets(
     'batch delete requires confirmation and filtering clears selection',
     (t) async {
@@ -60,7 +150,9 @@ void main() {
       await t.pumpAndSettle();
       await t.tap(find.byType(Checkbox).first);
       await t.pumpAndSettle();
-      await t.tap(find.byTooltip('删除'));
+      await t.tap(find.byTooltip('更多操作'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('删除'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 400));
       expect(find.text('从云盘删除 2 项？'), findsOneWidget);
@@ -78,9 +170,7 @@ void main() {
   testWidgets('copy sends selected ID and explicit family destination', (
     t,
   ) async {
-    final fake = Fake();
-    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
-    await t.pumpAndSettle();
+    final fake = await boot(t);
     await t.tap(find.byType(Checkbox).last);
     await t.pump(const Duration(milliseconds: 400));
     await t.pumpAndSettle();
@@ -109,11 +199,12 @@ void main() {
     final fake = Fake();
     await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
     await t.pumpAndSettle();
-    expect(fake.ops, ['restore', 'list', 'space', 'families']);
+    expect(fake.ops, ['restore', 'pins', 'list', 'space', 'families']);
     await t.tap(find.text('退出登录'));
     await t.pumpAndSettle();
     expect(fake.ops, [
       'restore',
+      'pins',
       'list',
       'space',
       'families',

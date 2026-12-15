@@ -20,6 +20,9 @@ func TestSessionLifecycle(t *testing.T) {
 			t.Fatal("restore failed", err)
 		}
 		data, err := s.client.MarshalSession()
+		if len(s.store.pins) != 2 || s.store.pins[1].Family != "12" {
+			t.Fatal("missing saved locations")
+		}
 		if err != nil || !bytes.Contains(data, []byte("fake-family-secret")) {
 			t.Fatal("family session missing")
 		}
@@ -43,6 +46,20 @@ func TestSessionLifecycle(t *testing.T) {
 	raw, err := os.ReadFile(s.store.file)
 	if err != nil || bytes.Contains(raw, []byte("fake-")) {
 		t.Fatal("plaintext or missing file", err)
+	}
+	if _, err = s.run(ctx, request{Op: "restore"}); err != nil || len(s.store.pins) != 0 {
+		t.Fatal("legacy restore", err)
+	}
+	stale := s
+	if err = s.savePins([]location{{"", "private-dir"}, {"12", "private-dir"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = stale.savePins(nil); !errors.Is(err, errPins) {
+		t.Fatal("stale write accepted")
+	}
+	raw, err = os.ReadFile(s.store.file)
+	if err != nil || bytes.Contains(raw, []byte("private-dir")) {
+		t.Fatal("unencrypted location")
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSessionLifecycle$")
 	cmd.Env = append(os.Environ(), "WING_TEST_CHILD=1")

@@ -387,6 +387,9 @@ extension Explorer on _DriveState {
     );
     if (!mounted) return;
     quota.remove(dest ?? family);
+    if (op == 'rename' || op == 'move' || op == 'delete')
+      await relocate(op, items, target);
+    if (!mounted) return;
     await load(family, path);
     if (mounted) notice('${commands[op]!.$1}操作完成，共 ${items.length} 项');
   }
