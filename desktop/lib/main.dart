@@ -1,14 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:file_selector/file_selector.dart';
 import 'core.dart';
+import 'dart:convert';
+import 'dart:async';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:flutter/services.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:window_manager/window_manager.dart';
 part 'explorer.dart';
 part 'places.dart';
+part 'preview.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  MediaKit.ensureInitialized();
   await windowManager.ensureInitialized();
   await windowManager.setMinimumSize(const Size(420, 420));
   await windowManager.setTitleBarStyle(
@@ -98,6 +104,7 @@ class _DriveState extends State<Drive> {
   final back = <(String, String)>[], forward = <(String, String)>[];
   final pins = <Place>[], recent = <Place>[];
   final filesFocus = FocusNode();
+  Future<void> thumbnails = Future.value();
   final query = TextEditingController();
   String? anchor;
   String sortKey = 'Name';

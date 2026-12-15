@@ -8,6 +8,7 @@ const commands = {
   'delete': ('删除', Icons.delete_outline),
   'path': ('复制路径', Icons.link),
   'info': ('属性', Icons.info_outline),
+  'preview': ('预览', Icons.visibility_outlined),
 };
 
 extension Explorer on _DriveState {
@@ -40,6 +41,8 @@ extension Explorer on _DriveState {
       if (busy) return;
       if (e['Dir']) {
         open(family, child(path, e['Name']));
+      } else if (previewKind(e) != null) {
+        showPreview(e, visible);
       } else {
         run('正在下载', () => download(e['Name']));
       }
@@ -67,7 +70,13 @@ extension Explorer on _DriveState {
       final bool dir = e['Dir'];
       final checked = selected.contains(name);
       final icon = Icon(
-        dir ? Icons.folder : Icons.insert_drive_file_outlined,
+        dir
+            ? Icons.folder
+            : switch (previewKind(e)) {
+                'image' => Icons.image_outlined,
+                'text' => Icons.article_outlined,
+                _ => Icons.insert_drive_file_outlined,
+              },
         size: grid ? 42 : 23,
         color: dir ? const Color(0xffe5a729) : colors.primary,
       );
@@ -109,7 +118,19 @@ extension Explorer on _DriveState {
           child: grid
               ? Column(
                   mainAxisAlignment: MainAxisAlignment.center,
-                  children: [icon, const SizedBox(height: 6), title],
+                  children: [
+                    if (previewKind(e) == 'image' &&
+                        e['Size'] <= 6 * 1024 * 1024)
+                      _Thumb(
+                        key: ObjectKey(e),
+                        fallback: icon,
+                        load: (alive) => queueThumb(e, alive),
+                      )
+                    else
+                      icon,
+                    const SizedBox(height: 6),
+                    title,
+                  ],
                 )
               : Row(
                   children: [
@@ -138,7 +159,11 @@ extension Explorer on _DriveState {
                     ],
                     IconButton(
                       tooltip: dir ? '打开' : '下载文件',
-                      onPressed: busy ? null : () => launch(e),
+                      onPressed: busy
+                          ? null
+                          : () => dir
+                                ? launch(e)
+                                : run('正在下载', () => download(name)),
                       icon: Icon(
                         dir ? Icons.chevron_right : Icons.download_outlined,
                         size: 19,
@@ -395,6 +420,7 @@ extension Explorer on _DriveState {
   }
 
   bool enabled(String op) => switch (op) {
+    'preview' => selected.length == 1 && previewKind(chosen.single) != null,
     'path' => true,
     'info' || 'rename' => selected.length == 1,
     'download' => selected.isNotEmpty && chosen.every((e) => !e['Dir']),
@@ -428,6 +454,20 @@ extension Explorer on _DriveState {
   void perform(String op) {
     if (busy || !enabled(op)) return;
     final items = chosen;
+    if (op == 'preview') {
+      showPreview(
+        items.single,
+        rows
+            .where(
+              (e) => e['Name'].toString().toLowerCase().contains(
+                filter.toLowerCase(),
+              ),
+            )
+            .toList()
+          ..sort(compareEntries),
+      );
+      return;
+    }
     final base = '${spaces[family] ?? family}:/${path == '.' ? '' : '$path/'}';
     run('正在处理所选项目', () async {
       switch (op) {

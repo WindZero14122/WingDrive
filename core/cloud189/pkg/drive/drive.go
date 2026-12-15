@@ -236,12 +236,19 @@ func (f *FS) Download(ctx context.Context, name string, w io.Writer) (Entry, err
 }
 
 func (f *FS) DownloadURL(ctx context.Context, name string) (*url.URL, error) {
+	return f.CheckedURL(ctx, name, "")
+}
+
+func (f *FS) CheckedURL(ctx context.Context, name, id string) (*url.URL, error) {
 	entry, err := f.statContext(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	if entry.IsDir() {
 		return nil, &fs.PathError{Op: "download", Path: name, Err: fs.ErrInvalid}
+	}
+	if id != "" && id != entry.ID() {
+		return nil, ErrChanged
 	}
 	return f.backend.DownloadURL(ctx, entry)
 }

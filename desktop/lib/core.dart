@@ -7,6 +7,8 @@ class Core {
   Completer<dynamic>? _pending;
   void Function(String)? _onCode;
   bool _closed = false;
+  bool _thumbnailPending = false;
+  bool get idle => !_closed && _pending == null;
 
   Future<void> start() async {
     final file = File(
@@ -32,6 +34,7 @@ class Core {
               }
               final pending = _pending;
               _pending = null;
+              _thumbnailPending = false;
               if (msg['error'] != null) {
                 pending?.completeError(msg['error']);
               } else {
@@ -53,9 +56,17 @@ class Core {
     String? local,
     Map<String, dynamic> options = const {},
     void Function(String)? onCode,
-  }) {
+  }) async {
+    if (_thumbnailPending) {
+      try {
+        await _pending?.future;
+      } catch (_) {
+        /* A missing thumbnail must not fail the next user action. */
+      }
+    }
     if (_closed || _process == null) throw '连接已关闭，请重新登录';
     if (_pending != null) throw '正在处理上一项操作';
+    _thumbnailPending = op == 'thumb';
     _onCode = onCode;
     final pending = _pending = Completer<dynamic>();
     _process!.stdin.add(

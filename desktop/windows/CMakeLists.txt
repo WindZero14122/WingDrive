@@ -57,6 +57,17 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# Ninja checks link inputs before the plugin's ALL extraction targets run.
+if(CMAKE_GENERATOR STREQUAL "Ninja")
+  add_custom_target(wing_media_prepare)
+  foreach(archive LIBMPV ANGLE)
+    set(extractor media_kit_libs_windows_video_${archive}_EXTRACT)
+    if(TARGET ${extractor})
+      add_dependencies(wing_media_prepare ${extractor})
+    endif()
+  endforeach()
+endif()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can

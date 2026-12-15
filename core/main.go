@@ -19,6 +19,7 @@ import (
 )
 
 type request struct {
+	ID                              string
 	Op, Family, Path, Local, Target string
 	TargetFamily                    *string
 	Selected                        []drive.Selection
@@ -69,6 +70,8 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, errPreview):
+				message = "文件过大或格式不支持，请下载后打开"
 			case errors.Is(err, errPins):
 				message = "收藏未保存，请检查是否在其他窗口更改了登录状态或收藏，并重启客户端"
 			case errors.Is(err, drive.ErrChanged):
@@ -167,6 +170,20 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	switch r.Op {
 	case "space":
 		return d.Space(ctx)
+	case "image", "text", "thumb":
+		return s.preview(ctx, d, r)
+	case "stream":
+		if r.ID == "" {
+			return nil, drive.ErrChanged
+		}
+		u, err := d.CheckedURL(ctx, r.Path, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		if u == nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+			return nil, errPreview
+		}
+		return u.String(), nil
 	case "copy", "move", "delete", "rename":
 		target := d
 		if r.Op == "copy" || r.Op == "move" {

@@ -4,6 +4,7 @@ import 'package:wingdrive/core.dart';
 import 'package:wingdrive/main.dart';
 
 class Fake extends Core {
+  bool gallery = false;
   final ops = <String>[];
   Map<String, dynamic>? mutation;
   bool saved = true;
@@ -20,12 +21,26 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (options.isNotEmpty) mutation = options;
+    if (op == 'text') return {'text': '预览文字', 'truncated': true};
+    if (op == 'image' || op == 'thumb')
+      return 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mNkAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
+    if (gallery && op == 'list')
+      return [
+        for (final name in ['a.png', 'b.png'])
+          {
+            'Name': name,
+            'ID': name,
+            'Dir': false,
+            'Size': 68,
+            'Modified': '2026-12-16',
+          },
+      ];
     if (op == 'pins') return pins;
     if (op == 'savePins') {
       pins = options['pins'];
       return null;
     }
-    if (options.isNotEmpty) mutation = options;
     if (op == 'restore') return saved;
     if (op == 'logout') saved = false;
     if (op == 'login') throw '等待扫码';
@@ -58,6 +73,62 @@ class Fake extends Core {
 }
 
 void main() {
+  Future<void> openFileByName(WidgetTester t, String name) async {
+    await t.tap(find.text(name));
+    await t.pump(const Duration(milliseconds: 60));
+    await t.tap(find.text(name));
+    await t.pumpAndSettle();
+  }
+
+  testWidgets(
+    'text preview uses the selected file ID, marks truncation and closes',
+    (t) async {
+      final fake = Fake();
+      await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+      await t.pumpAndSettle();
+      await openFileByName(t, 'notes.txt');
+      expect(find.text('预览文字'), findsOneWidget);
+      expect(find.textContaining('256 KiB'), findsOneWidget);
+      expect(fake.ops.last, 'text');
+      expect(fake.mutation!['ID'], '2');
+      await t.tap(find.byType(CloseButton));
+      await t.pumpAndSettle();
+      expect(find.text('notes.txt'), findsOneWidget);
+    },
+  );
+  testWidgets('gallery rotates, zooms and changes images', (t) async {
+    final fake = Fake()..gallery = true;
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    await openFileByName(t, 'a.png');
+    await t.tap(find.byTooltip('放大'));
+    await t.pumpAndSettle();
+    expect(
+      t
+          .widget<InteractiveViewer>(find.byType(InteractiveViewer))
+          .transformationController!
+          .value
+          .getMaxScaleOnAxis(),
+      greaterThan(1),
+    );
+    await t.tap(find.byTooltip('顺时针旋转'));
+    await t.pumpAndSettle();
+    expect(
+      t
+          .widget<RotatedBox>(
+            find.descendant(
+              of: find.byType(InteractiveViewer),
+              matching: find.byType(RotatedBox),
+            ),
+          )
+          .quarterTurns,
+      1,
+    );
+    await t.tap(find.byTooltip('下一张'));
+    await t.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+    expect(fake.mutation!['ID'], 'b.png');
+  });
   Future<Fake> boot(WidgetTester t, {List pins = const []}) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(1100, 680);

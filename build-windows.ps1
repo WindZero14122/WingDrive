@@ -23,7 +23,7 @@ try {
         if($LASTEXITCODE -and "$output" -notmatch 'Unable to find suitable Visual Studio'){throw "$output"}
         if(!(Test-Path windows/flutter/ephemeral/generated_config.cmake)){throw 'Missing Flutter config'}
         $env:WING_VCVARS=(Resolve-Path -LiteralPath $VcVars).Path
-        cmd.exe /d /c 'call "%WING_VCVARS%" && cmake -S windows -B build/ninja -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=build/windows/x64/runner/Release && cmake --build build/ninja --target install'
+        cmd.exe /d /c 'call "%WING_VCVARS%" && cmake -S windows -B build/ninja -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=build/windows/x64/runner/Release && cmake --build build/ninja --target wing_media_prepare && cmake -S windows -B build/ninja && cmake --build build/ninja --target install'
     }
     if($LASTEXITCODE){throw 'Windows build failed'}
     $dest='build/windows/x64/runner/Release'
