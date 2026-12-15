@@ -18,8 +18,13 @@ import (
 	"github.com/gowsp/cloud189/pkg/drive"
 )
 
-type request struct{ Op, Family, Path, Local string }
+type request struct {
+	Op, Family, Path, Local, Target string
+	TargetFamily                    *string
+	Selected                        []drive.Selection
+}
 type item struct {
+	ID       string
 	Name     string
 	Dir      bool
 	Size     int64
@@ -48,6 +53,7 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		defer close(commands)
 		defer cancel()
 		lines := bufio.NewScanner(in)
+		lines.Buffer(make([]byte, 4096), 4<<20)
 		for lines.Scan() {
 			commands <- lines.Text()
 		}
@@ -62,6 +68,12 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, drive.ErrChanged):
+				message = "文件已变化，请刷新后重新选择"
+			case errors.Is(err, fs.ErrInvalid):
+				message = "名称或目标目录无效，不能操作原目录或其子目录"
+			case errors.Is(err, fs.ErrNotExist):
+				message = "文件或文件夹不存在，请刷新"
 			case errors.Is(err, errStorage):
 				message = "无法保存登录状态，请检查本机存储权限后重新扫码"
 			case r.Op == "logout":
@@ -143,6 +155,29 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		}
 	}
 	switch r.Op {
+	case "space":
+		return d.Space(ctx)
+	case "copy", "move", "delete", "rename":
+		target := d
+		if r.Op == "copy" || r.Op == "move" {
+			if r.TargetFamily == nil {
+				return nil, fs.ErrInvalid
+			}
+			if *r.TargetFamily != r.Family {
+				if r.Op == "move" || r.Family != "" && *r.TargetFamily != "" {
+					return nil, fs.ErrInvalid
+				}
+				target = s.client.Personal()
+				if *r.TargetFamily != "" {
+					var err error
+					target, err = s.client.Family(ctx, *r.TargetFamily)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		return nil, d.ApplySelection(ctx, r.Op, r.Path, r.Selected, target, r.Target)
 	case "list":
 		entries, err := d.ReadDirContext(ctx, r.Path)
 		if err != nil {
@@ -157,7 +192,11 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 			if !validLeaf(e.Name()) {
 				return nil, fs.ErrInvalid
 			}
-			items = append(items, item{e.Name(), e.IsDir(), info.Size(), info.ModTime().Local().Format("2006-01-02 15:04")})
+			entry, ok := e.(drive.Entry)
+			if !ok {
+				return nil, fs.ErrInvalid
+			}
+			items = append(items, item{entry.ID(), e.Name(), e.IsDir(), info.Size(), info.ModTime().Local().Format("2006-01-02 15:04")})
 		}
 		return items, nil
 	case "mkdir":
