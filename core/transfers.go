@@ -1,0 +1,397 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"github.com/gowsp/cloud189/pkg/app"
+	"github.com/gowsp/cloud189/pkg/drive"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+var errQueue = errors.New("queue storage unavailable")
+var errRunning = errors.New("active transfers")
+var errDuplicate = errors.New("duplicate destination")
+
+type transferSpec struct {
+	Upload                  bool
+	Family, Path, Local, ID string
+	Size                    int64
+}
+type transferView struct {
+	transferSpec
+	Key, State, Error string
+	Done              int64
+}
+type transfer struct {
+	transferView
+	Checkpoint app.UploadCheckpoint
+	Modified   int64
+	cancel     context.CancelFunc
+}
+type transferQueue struct {
+	lock        *os.File
+	mu          sync.Mutex
+	file        string
+	items       []*transfer
+	ctx         context.Context
+	credentials []byte
+	dirty       bool
+}
+
+func validToken(s string) bool   { _, err := hex.DecodeString(s); return len(s) == 32 && err == nil }
+func (t *transfer) part() string { return filepath.Join(filepath.Dir(t.Local), ".wing-"+t.Key+".part") }
+func (q *transferQueue) load() error {
+	raw, err := os.ReadFile(q.file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errQueue
+	}
+	data, err := cryptSession(raw, false)
+	if err != nil {
+		return errQueue
+	}
+	defer clear(data)
+	if json.Unmarshal(data, &q.items) != nil {
+		return errQueue
+	}
+	for _, t := range q.items {
+		if t == nil || !validToken(t.Key) || !filepath.IsAbs(t.Local) {
+			return errQueue
+		}
+		if t.State != "done" && t.State != "failed" {
+			t.State = "paused"
+		}
+		if !t.Upload && t.State != "done" {
+			t.Done = 0
+			if info, err := os.Lstat(t.part()); err == nil && info.Mode().IsRegular() {
+				t.Done = info.Size()
+			}
+		}
+	}
+	return nil
+}
+func (q *transferQueue) save() error {
+	q.dirty = true
+	data, err := json.Marshal(q.items)
+	if err != nil || len(data) > 900<<10 {
+		return errQueue
+	}
+	defer clear(data)
+	encrypted, err := cryptSession(data, true)
+	if err != nil || writeAtomic(q.file, encrypted) != nil {
+		return errQueue
+	}
+	q.dirty = false
+	return nil
+}
+func (q *transferQueue) logout() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, t := range q.items {
+		if t.State != "done" {
+			return errRunning
+		}
+	}
+	if err := os.Remove(q.file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return errQueue
+	}
+	clear(q.credentials)
+	if q.lock != nil {
+		q.lock.Close()
+	}
+	return nil
+}
+func (s *session) transfers(parent context.Context, r request) (any, error) {
+	if s.queue == nil {
+		if !validToken(s.store.queueID) {
+			return nil, errQueue
+		}
+		q := &transferQueue{ctx: parent, file: filepath.Join(filepath.Dir(s.store.file), "tasks-"+s.store.queueID+".dpapi")}
+		lock, err := queueLock(q.file + ".lock")
+		if err != nil {
+			return nil, errQueue
+		}
+		q.lock = lock
+		if err := q.load(); err != nil {
+			lock.Close()
+			return nil, err
+		}
+		s.queue = q
+	}
+	q := s.queue
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if r.Op != "jobs" {
+		data, err := s.client.MarshalSession()
+		if err != nil {
+			return nil, err
+		}
+		clear(q.credentials)
+		q.credentials = data
+		if err := q.command(r); err != nil {
+			return nil, err
+		}
+		q.start()
+	}
+	if q.dirty {
+		if err := q.save(); err != nil {
+			return nil, err
+		}
+	}
+	views := make([]transferView, 0, len(q.items))
+	for _, t := range q.items {
+		views = append(views, t.transferView)
+	}
+	return views, nil
+}
+func (q *transferQueue) enqueue(specs []transferSpec) error {
+	if len(specs) == 0 || len(specs)+len(q.items) > 500 {
+		return errQueue
+	}
+	next := slices.Clone(q.items)
+	for _, spec := range specs {
+		if !fs.ValidPath(spec.Path) || strings.ContainsAny(spec.Path, "\\\x00") || !filepath.IsAbs(spec.Local) || spec.Size < 0 {
+			return fs.ErrInvalid
+		}
+		spec.Local = filepath.Clean(spec.Local)
+		t := &transfer{transferView: transferView{transferSpec: spec, State: "queued"}}
+		if t.Upload {
+			info, err := os.Stat(t.Local)
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() || !validLeaf(filepath.Base(t.Local)) {
+				return fs.ErrInvalid
+			}
+			t.Size = info.Size()
+			t.Modified = info.ModTime().UnixNano()
+		} else if t.ID == "" || t.Path == "." {
+			return fs.ErrInvalid
+		}
+		for _, old := range next {
+			if old.State == "done" || old.Upload != t.Upload {
+				continue
+			}
+			if !t.Upload && strings.EqualFold(old.Local, t.Local) || t.Upload && old.Family == t.Family && old.Path == t.Path && strings.EqualFold(filepath.Base(old.Local), filepath.Base(t.Local)) {
+				return errDuplicate
+			}
+		}
+		var token [16]byte
+		rand.Read(token[:])
+		t.Key = hex.EncodeToString(token[:])
+		next = append(next, t)
+	}
+	old := q.items
+	q.items = next
+	if err := q.save(); err != nil {
+		q.items = old
+		return err
+	}
+	return nil
+}
+func (q *transferQueue) command(r request) error {
+	switch r.Op {
+	case "pauseAll", "resumeAll":
+		for _, t := range q.items {
+			if r.Op == "pauseAll" {
+				if t.cancel != nil {
+					t.State = "pausing"
+					t.cancel()
+				} else if t.State == "queued" {
+					t.State = "paused"
+				}
+			} else if t.State == "paused" {
+				t.State = "queued"
+			}
+		}
+		return q.save()
+	case "enqueue":
+		return q.enqueue(r.Tasks)
+	case "clearDone":
+		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool { return t.State == "done" })
+		return q.save()
+	}
+	for i, t := range q.items {
+		if t.Key != r.ID {
+			continue
+		}
+		if t.cancel != nil {
+			if r.Op != "pause" {
+				return errRunning
+			}
+			t.State = "pausing"
+			t.cancel()
+			return nil
+		}
+		switch r.Op {
+		case "pause":
+			if t.State == "queued" {
+				t.State = "paused"
+			}
+		case "resume", "restart":
+			if t.State != "failed" && t.State != "paused" {
+				return fs.ErrInvalid
+			}
+			if r.Op == "restart" {
+				if !t.Upload {
+					if err := removePart(t); err != nil {
+						return err
+					}
+				}
+				t.Checkpoint = app.UploadCheckpoint{}
+				t.Done = 0
+			}
+			t.State = "queued"
+			t.Error = ""
+		case "discard":
+			if !t.Upload && t.State != "done" {
+				if err := removePart(t); err != nil {
+					return err
+				}
+			}
+			q.items = slices.Delete(q.items, i, i+1)
+		default:
+			return fs.ErrInvalid
+		}
+		return q.save()
+	}
+	return fs.ErrNotExist
+}
+func removePart(t *transfer) error {
+	info, err := os.Lstat(t.part())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fs.ErrInvalid
+	}
+	return os.Remove(t.part())
+}
+
+// Worker clients are independent: their token refresh must never race the UI vault.
+func (q *transferQueue) start() {
+	if q.ctx.Err() != nil {
+		return
+	}
+	running := 0
+	for _, t := range q.items {
+		if t.cancel != nil {
+			running++
+		}
+	}
+	for _, t := range q.items {
+		if running >= 3 {
+			return
+		}
+		if t.State != "queued" {
+			continue
+		}
+		c, err := app.FromSession(q.credentials)
+		if err != nil {
+			t.State = "failed"
+			t.Error = "请重新登录"
+			q.dirty = true
+			continue
+		}
+		c.OnRefresh(func() error { return nil })
+		ctx, cancel := context.WithTimeout(q.ctx, 24*time.Hour)
+		t.cancel = cancel
+		t.State = "running"
+		running++
+		go q.work(ctx, c, t)
+	}
+}
+func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
+	d := c.Personal()
+	var err error
+	if t.Family != "" {
+		d, err = c.Family(ctx, t.Family)
+	}
+	if err == nil {
+		if t.Upload {
+			err = q.upload(ctx, d, t)
+		} else {
+			err = q.download(ctx, d, t)
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	t.cancel()
+	t.cancel = nil
+	switch {
+	case err == nil:
+		t.State = "done"
+		t.Done = t.Size
+		t.Checkpoint = app.UploadCheckpoint{}
+	case t.State == "pausing":
+		t.State = "paused"
+	default:
+		t.State = "failed"
+		t.Error = transferMessage(err)
+	}
+	_ = q.save()
+	q.start()
+}
+func transferMessage(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrExist):
+		return "目标已存在，未覆盖"
+	case errors.Is(err, app.ErrRange):
+		return "云端未返回指定区间，请重新开始"
+	case errors.Is(err, drive.ErrChanged), errors.Is(err, app.ErrSourceChanged):
+		return "源文件已变化，请移除后重新添加"
+	case errors.Is(err, fs.ErrNotExist):
+		return "源文件或目录不存在"
+	case errors.Is(err, errIntegrity):
+		return "内容校验失败，请重新开始"
+	case errors.Is(err, errQueue):
+		return "无法保存断点"
+	default:
+		return "传输失败，请检查网络或重试"
+	}
+}
+func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) error {
+	info, err := os.Stat(t.Local)
+	if err != nil {
+		return err
+	}
+	if info.Size() != t.Size || info.ModTime().UnixNano() != t.Modified {
+		return app.ErrSourceChanged
+	}
+	dest := path.Join(t.Path, filepath.Base(t.Local))
+	if _, err = d.StatContext(ctx, dest); err == nil {
+		return fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	ctx = app.TrackUpload(ctx, t.Checkpoint, func(cp app.UploadCheckpoint) error {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		t.Checkpoint = cp
+		t.Done = min(t.Size, int64(cp.Parts)*app.UploadPartSize)
+		return q.save()
+	})
+	entry, err := d.PutFile(ctx, dest, t.Local, drive.PutOptions{})
+	if err != nil {
+		return err
+	}
+	if entry.Size() != t.Size {
+		return errIntegrity
+	}
+	return nil
+}

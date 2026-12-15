@@ -15,6 +15,21 @@ type dataBlob struct {
 
 var crypt32 = syscall.NewLazyDLL(filepath.Join(os.Getenv("SystemRoot"), "System32", "crypt32.dll"))
 
+// The OS releases the exclusive handle even on an abrupt desktop exit.
+func queueLock(name string) (*os.File, error) {
+	p, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	const deleteOnClose = 0x04000000
+	const fileAttributeTemporary = 0x100
+	h, err := syscall.CreateFile(p, syscall.GENERIC_READ|syscall.GENERIC_WRITE, 0, nil, syscall.OPEN_ALWAYS, fileAttributeTemporary|deleteOnClose, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), name), nil
+}
+
 func cryptSession(data []byte, protect bool) ([]byte, error) {
 	if len(data) == 0 || len(data) > 1<<20 {
 		return nil, errStorage

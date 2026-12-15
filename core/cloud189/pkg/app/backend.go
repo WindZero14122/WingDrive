@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 
 	appupload "github.com/gowsp/cloud189/internal/app/upload"
 	"github.com/gowsp/cloud189/pkg/drive"
@@ -168,7 +170,7 @@ func (b *familyBackend) Usage(ctx context.Context, entry drive.Entry) (drive.Usa
 	return b.family.DirUsage(ctx, entry)
 }
 
-func openResponse(resp *http.Response, err error) (io.ReadCloser, error) {
+func openResponse(offset, size int64, resp *http.Response, err error) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -176,14 +178,29 @@ func openResponse(resp *http.Response, err error) (io.ReadCloser, error) {
 		resp.Body.Close()
 		return nil, fmt.Errorf("download returned %s", resp.Status)
 	}
+	if offset > 0 || resp.StatusCode == http.StatusPartialContent {
+		expected := "bytes " + strconv.FormatInt(offset, 10) + "-" + strconv.FormatInt(size-1, 10) + "/" + strconv.FormatInt(size, 10)
+		if resp.StatusCode != http.StatusPartialContent || strings.TrimSpace(resp.Header.Get("Content-Range")) != expected {
+			resp.Body.Close()
+			return nil, ErrRange
+		}
+	}
 	return resp.Body, nil
 }
+
+var ErrRange = errors.New("unexpected download range")
+
 func (b *personalBackend) Open(ctx context.Context, entry drive.Entry, offset int64) (io.ReadCloser, error) {
-	return openResponse(b.client.download(ctx, entry, offset))
+	resp, err := b.client.download(ctx, entry, offset)
+	return openResponse(offset, entry.Size(), resp, err)
 }
 func (b *familyBackend) Open(ctx context.Context, entry drive.Entry, offset int64) (io.ReadCloser, error) {
-	return openResponse(b.family.Download(ctx, entry, offset))
+	resp, err := b.family.Download(ctx, entry, offset)
+	return openResponse(offset, entry.Size(), resp, err)
 }
+
+func (f *fileInfo) ContentMD5() string   { return f.Md5 }
+func (f *fileDetail) ContentMD5() string { return f.Md5 }
 func (b *personalBackend) DownloadURL(ctx context.Context, entry drive.Entry) (*url.URL, error) {
 	raw, err := b.client.detail(ctx, entry.ID())
 	if err != nil {

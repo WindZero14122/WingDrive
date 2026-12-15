@@ -117,7 +117,7 @@ extension Places on _DriveState {
           child: ListTile(
             dense: true,
             contentPadding: const EdgeInsets.only(left: 12),
-            selected: (family, path) == p,
+            selected: !transferView && (family, path) == p,
             selectedTileColor: Theme.of(context).colorScheme.primaryContainer,
             title: Text(
               p.$2.split('/').last,

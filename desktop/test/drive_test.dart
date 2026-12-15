@@ -9,6 +9,7 @@ class Fake extends Core {
   Map<String, dynamic>? mutation;
   bool saved = true;
   List pins = [];
+  final tasks = <Map<String, dynamic>>[];
   @override
   Future<void> start() async {}
   @override
@@ -21,6 +22,29 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'jobs') return tasks.toList();
+    if (const {
+      'pause',
+      'resume',
+      'pauseAll',
+      'resumeAll',
+      'discard',
+      'clearDone',
+    }.contains(op)) {
+      if (op == 'clearDone') {
+        tasks.removeWhere((j) => j['State'] == 'done');
+      } else if (op == 'discard') {
+        tasks.removeWhere((j) => j['Key'] == options['ID']);
+      } else {
+        for (final j in tasks) {
+          if (j['State'] != 'done' &&
+              (op.endsWith('All') || j['Key'] == options['ID'])) {
+            j['State'] = op.startsWith('pause') ? 'paused' : 'running';
+          }
+        }
+      }
+      return tasks.toList();
+    }
     if (options.isNotEmpty) mutation = options;
     if (op == 'text') return {'text': '预览文字', 'truncated': true};
     if (op == 'image' || op == 'thumb')
@@ -73,6 +97,58 @@ class Fake extends Core {
 }
 
 void main() {
+  testWidgets(
+    'transfer controls, filters, narrow layout and discard confirmation',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      final fake = Fake();
+      for (final name in ['a.bin', 'b.bin']) {
+        final upload = name == 'a.bin';
+        fake.tasks.add({
+          'Key': name,
+          'Family': '',
+          'Local': 'C:\\tmp\\$name',
+          'Path': upload ? '.' : name,
+          'Size': 100,
+          'Done': upload ? 25 : 100,
+          'State': upload ? 'running' : 'done',
+          'Upload': upload,
+        });
+      }
+      await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+      await t.pumpAndSettle();
+      Future<void> tap(Finder f) async {
+        await t.tap(f);
+        await t.pumpAndSettle();
+      }
+
+      await tap(find.text('传输中心'));
+      expect(find.textContaining('25.0%'), findsOneWidget);
+      await tap(find.byTooltip('全部暂停'));
+      expect(find.byTooltip('继续'), findsOneWidget);
+      await tap(find.byTooltip('全部继续'));
+      await tap(find.byTooltip('暂停'));
+      await tap(find.byTooltip('继续'));
+      await tap(find.text('下载'));
+      expect(find.text('a.bin'), findsNothing);
+      expect(find.text('b.bin'), findsOneWidget);
+      await tap(find.byTooltip('清除已完成'));
+      await tap(find.text('全部'));
+      t.view.physicalSize = const Size(420, 420);
+      await t.pumpAndSettle();
+      await tap(find.byTooltip('暂停'));
+      await tap(find.byTooltip('移除任务'));
+      await tap(find.text('取消'));
+      expect(fake.tasks, hasLength(1));
+      await tap(find.byTooltip('移除任务'));
+      await tap(find.text('确定'));
+      expect(find.text('暂无传输任务'), findsOneWidget);
+      await tap(find.byTooltip('返回文件夹'));
+      expect(find.text('notes.txt'), findsOneWidget);
+    },
+  );
   Future<void> openFileByName(WidgetTester t, String name) async {
     await t.tap(find.text(name));
     await t.pump(const Duration(milliseconds: 60));
@@ -270,11 +346,12 @@ void main() {
     final fake = Fake();
     await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
     await t.pumpAndSettle();
-    expect(fake.ops, ['restore', 'pins', 'list', 'space', 'families']);
+    expect(fake.ops, ['restore', 'jobs', 'pins', 'list', 'space', 'families']);
     await t.tap(find.text('退出登录'));
     await t.pumpAndSettle();
     expect(fake.ops, [
       'restore',
+      'jobs',
       'pins',
       'list',
       'space',

@@ -11,6 +11,7 @@ import 'package:window_manager/window_manager.dart';
 part 'explorer.dart';
 part 'places.dart';
 part 'preview.dart';
+part 'transfers.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -93,7 +94,10 @@ class Drive extends StatefulWidget {
   State<Drive> createState() => _DriveState();
 }
 
-class _DriveState extends State<Drive> {
+class _DriveState extends State<Drive> with WindowListener {
+  bool closing = false;
+  @override
+  void onWindowClose() => handleClose();
   Core? core;
   String? qr, error;
   bool signed = false, busy = false;
@@ -104,6 +108,12 @@ class _DriveState extends State<Drive> {
   final back = <(String, String)>[], forward = <(String, String)>[];
   final pins = <Place>[], recent = <Place>[];
   final filesFocus = FocusNode();
+  Timer? poll;
+  List<Map> jobs = [];
+  bool transferView = false;
+  String jobFilter = '全部';
+  String? jobError;
+  final pendingRefresh = <Place>{};
   Future<void> thumbnails = Future.value();
   final query = TextEditingController();
   String? anchor;
@@ -114,11 +124,17 @@ class _DriveState extends State<Drive> {
   @override
   void initState() {
     super.initState();
+    if (widget.native) {
+      windowManager.addListener(this);
+      unawaited(windowManager.setPreventClose(true));
+    }
     login(restore: true);
   }
 
   @override
   void dispose() {
+    if (widget.native) windowManager.removeListener(this);
+    poll?.cancel();
     filesFocus.dispose();
     query.dispose();
     core?.close();
@@ -127,12 +143,18 @@ class _DriveState extends State<Drive> {
 
   Future<void> logout() async {
     if (busy) return;
-    if (pins.isNotEmpty) {
+    if (jobs.any((j) => j['State'] != 'done')) {
+      notice('请先完成或移除未完成的传输任务');
+      return;
+    }
+    if (pins.isNotEmpty || jobs.isNotEmpty) {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('退出登录？'),
-          content: Text('本机保存的 ${pins.length} 个收藏位置将被清除。云盘里的文件不会被删除。'),
+          content: Text(
+            '将清除本机的 ${pins.length} 个收藏位置和 ${jobs.length} 条传输记录。云盘文件不会被删除。',
+          ),
           actions: [
             TextButton(
               autofocus: true,
@@ -155,6 +177,12 @@ class _DriveState extends State<Drive> {
   }
 
   Future<void> login({bool restore = false}) async {
+    poll?.cancel();
+    jobs = [];
+    transferView = false;
+    jobFilter = '全部';
+    jobError = null;
+    pendingRefresh.clear();
     core?.close();
     final c = core = widget.createCore();
     setState(() {
@@ -192,6 +220,12 @@ class _DriveState extends State<Drive> {
         qr = null;
       });
       await run('正在读取云盘', () async {
+        await pollJobs(initial: true);
+        if (!mounted || core != c) return;
+        poll = Timer.periodic(
+          const Duration(milliseconds: 600),
+          (_) => pollJobs(),
+        );
         final stored = await c.call('pins') as List? ?? [];
         if (!mounted || core != c) return;
         pins.addAll(
@@ -270,6 +304,7 @@ class _DriveState extends State<Drive> {
         family = id;
         path = dir;
         rows = list;
+        pendingRefresh.remove((id, dir));
         if (dir != '.') {
           recent.remove((id, dir));
           recent.insert(0, (id, dir));
@@ -291,7 +326,11 @@ class _DriveState extends State<Drive> {
     }
   }
 
-  void open(String id, String dir) => run('正在读取文件', () => load(id, dir));
+  void open(String id, String dir) {
+    setState(() => transferView = false);
+    run('正在读取文件', () => load(id, dir));
+  }
+
   Future<void> upload() async {
     await uploadFiles(await openFiles());
   }
@@ -313,13 +352,8 @@ class _DriveState extends State<Drive> {
       suggestedName: name.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_'),
     );
     if (target == null || !mounted) return;
-    await core!.call(
-      'download',
-      family: family,
-      path: child(path, name),
-      local: target.path,
-    );
-    if (mounted) notice('已下载到 ${target.path}');
+    final entry = rows.singleWhere((e) => e['Name'] == name);
+    await enqueue([downloadSpec(entry, target.path)]);
   }
 
   Future<void> mkdir([Map? entry]) async {
@@ -462,7 +496,7 @@ class _DriveState extends State<Drive> {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(6),
                       ),
-                      selected: s.key == family && path == '.',
+                      selected: !transferView && s.key == family && path == '.',
                       selectedTileColor: colors.primaryContainer,
                       leading: Icon(
                         s.key.isEmpty
@@ -482,6 +516,7 @@ class _DriveState extends State<Drive> {
                     title: const Text('刷新家庭云'),
                     onTap: () => run('正在读取家庭云', families),
                   ),
+                  transferLink(wide),
                   ...places(wide),
                 ],
               ),
@@ -501,172 +536,178 @@ class _DriveState extends State<Drive> {
       body: Row(
         children: [
           if (wide) SizedBox(width: 208, child: sidebar),
-          Expanded(
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
-                  child: Row(
-                    children: [
-                      if (!wide) const DrawerButton(),
-                      for (final stack in [back, forward])
-                        IconButton(
-                          tooltip: stack == back ? '后退' : '前进',
-                          onPressed: busy || stack.isEmpty
-                              ? null
-                              : () => run(
-                                  '正在读取文件',
-                                  () => load(
-                                    stack.last.$1,
-                                    stack.last.$2,
-                                    step: stack == back ? -1 : 1,
+          if (transferView)
+            Expanded(child: transferPanel(wide))
+          else
+            Expanded(
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
+                    child: Row(
+                      children: [
+                        if (!wide) const DrawerButton(),
+                        for (final stack in [back, forward])
+                          IconButton(
+                            tooltip: stack == back ? '后退' : '前进',
+                            onPressed: busy || stack.isEmpty
+                                ? null
+                                : () => run(
+                                    '正在读取文件',
+                                    () => load(
+                                      stack.last.$1,
+                                      stack.last.$2,
+                                      step: stack == back ? -1 : 1,
+                                    ),
                                   ),
-                                ),
-                          icon: Icon(
-                            stack == back
-                                ? Icons.arrow_back
-                                : Icons.arrow_forward,
+                            icon: Icon(
+                              stack == back
+                                  ? Icons.arrow_back
+                                  : Icons.arrow_forward,
+                            ),
                           ),
+                        IconButton(
+                          tooltip: '上一级',
+                          onPressed: busy || parts.isEmpty
+                              ? null
+                              : () => open(
+                                  family,
+                                  parts.length == 1
+                                      ? '.'
+                                      : parts.take(parts.length - 1).join('/'),
+                                ),
+                          icon: const Icon(Icons.arrow_upward),
                         ),
-                      IconButton(
-                        tooltip: '上一级',
-                        onPressed: busy || parts.isEmpty
-                            ? null
-                            : () => open(
-                                family,
-                                parts.length == 1
-                                    ? '.'
-                                    : parts.take(parts.length - 1).join('/'),
-                              ),
-                        icon: const Icon(Icons.arrow_upward),
-                      ),
-                      Expanded(
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          reverse: true,
-                          child: Row(
-                            children: [
-                              TextButton(
-                                onPressed: busy
-                                    ? null
-                                    : () => open(family, '.'),
-                                child: Text(spaces[family] ?? family),
-                              ),
-                              for (int i = 0; i < parts.length; i++) ...[
-                                const Icon(Icons.chevron_right, size: 16),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            reverse: true,
+                            child: Row(
+                              children: [
                                 TextButton(
                                   onPressed: busy
                                       ? null
-                                      : () => open(
-                                          family,
-                                          parts.take(i + 1).join('/'),
-                                        ),
-                                  child: Text(parts[i]),
+                                      : () => open(family, '.'),
+                                  child: Text(spaces[family] ?? family),
                                 ),
+                                for (int i = 0; i < parts.length; i++) ...[
+                                  const Icon(Icons.chevron_right, size: 16),
+                                  TextButton(
+                                    onPressed: busy
+                                        ? null
+                                        : () => open(
+                                            family,
+                                            parts.take(i + 1).join('/'),
+                                          ),
+                                    child: Text(parts[i]),
+                                  ),
+                                ],
                               ],
-                            ],
-                          ),
-                        ),
-                      ),
-                      if (path != '.') pinButton((family, path)),
-                      IconButton(
-                        tooltip: '刷新',
-                        onPressed: busy ? null : () => open(family, path),
-                        icon: const Icon(Icons.refresh),
-                      ),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  child: Row(
-                    children: [
-                      FilledButton.icon(
-                        onPressed: busy ? null : () => run('正在上传', upload),
-                        icon: const Icon(Icons.upload),
-                        label: const Text('上传'),
-                      ),
-                      IconButton(
-                        tooltip: '新建文件夹',
-                        onPressed: busy ? null : () => run('正在创建文件夹', mkdir),
-                        icon: const Icon(Icons.create_new_folder_outlined),
-                      ),
-                      if (MediaQuery.sizeOf(context).width >= 960)
-                        ...actionButtons(),
-                      IconButton(
-                        tooltip: grid ? '列表视图' : '网格视图',
-                        onPressed: () => setState(() => grid = !grid),
-                        icon: Icon(
-                          grid ? Icons.view_list_outlined : Icons.grid_view,
-                        ),
-                      ),
-                      PopupMenuButton<String>(
-                        tooltip: '更多操作',
-                        enabled: !busy,
-                        itemBuilder: (_) => menuItems(),
-                        onSelected: perform,
-                      ),
-                      Expanded(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 270),
-                          child: TextField(
-                            controller: query,
-                            key: ValueKey((family, path)),
-                            onChanged: (v) => setState(() {
-                              filter = v;
-                              clearSelection();
-                            }),
-                            onSubmitted: (_) => searchTree(),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              prefixIcon: IconButton(
-                                tooltip: '搜索此处及子文件夹',
-                                onPressed: busy || filter.trim().isEmpty
-                                    ? null
-                                    : searchTree,
-                                icon: const Icon(Icons.manage_search),
-                              ),
-                              hintText: '搜索当前目录',
-                              border: OutlineInputBorder(),
                             ),
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (error != null)
-                  ListTile(
-                    leading: const Icon(Icons.error_outline, color: Colors.red),
-                    title: Text(error!),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.close),
-                      onPressed: () => setState(() => error = null),
+                        if (path != '.') pinButton((family, path)),
+                        IconButton(
+                          tooltip: '刷新',
+                          onPressed: busy ? null : () => open(family, path),
+                          icon: const Icon(Icons.refresh),
+                        ),
+                      ],
                     ),
                   ),
-                SizedBox(
-                  height: 2,
-                  child: busy ? const LinearProgressIndicator() : null,
-                ),
-                Expanded(child: filePanel(visible, wide)),
-                const Divider(height: 1),
-                ListTile(
-                  dense: true,
-                  title: Text(
-                    busy
-                        ? activity
-                        : '${visible.length} 项    已选 ${selected.length} 项',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        FilledButton.icon(
+                          onPressed: busy ? null : () => run('正在上传', upload),
+                          icon: const Icon(Icons.upload),
+                          label: const Text('上传'),
+                        ),
+                        IconButton(
+                          tooltip: '新建文件夹',
+                          onPressed: busy ? null : () => run('正在创建文件夹', mkdir),
+                          icon: const Icon(Icons.create_new_folder_outlined),
+                        ),
+                        if (MediaQuery.sizeOf(context).width >= 960)
+                          ...actionButtons(),
+                        IconButton(
+                          tooltip: grid ? '列表视图' : '网格视图',
+                          onPressed: () => setState(() => grid = !grid),
+                          icon: Icon(
+                            grid ? Icons.view_list_outlined : Icons.grid_view,
+                          ),
+                        ),
+                        PopupMenuButton<String>(
+                          tooltip: '更多操作',
+                          enabled: !busy,
+                          itemBuilder: (_) => menuItems(),
+                          onSelected: perform,
+                        ),
+                        Expanded(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 270),
+                            child: TextField(
+                              controller: query,
+                              key: ValueKey((family, path)),
+                              onChanged: (v) => setState(() {
+                                filter = v;
+                                clearSelection();
+                              }),
+                              onSubmitted: (_) => searchTree(),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                prefixIcon: IconButton(
+                                  tooltip: '搜索此处及子文件夹',
+                                  onPressed: busy || filter.trim().isEmpty
+                                      ? null
+                                      : searchTree,
+                                  icon: const Icon(Icons.manage_search),
+                                ),
+                                hintText: '搜索当前目录',
+                                border: OutlineInputBorder(),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                  trailing: wide ? Text(quota[family] ?? '') : null,
-                ),
-              ],
+                  if (error != null)
+                    ListTile(
+                      leading: const Icon(
+                        Icons.error_outline,
+                        color: Colors.red,
+                      ),
+                      title: Text(error!),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () => setState(() => error = null),
+                      ),
+                    ),
+                  SizedBox(
+                    height: 2,
+                    child: busy ? const LinearProgressIndicator() : null,
+                  ),
+                  Expanded(child: filePanel(visible, wide)),
+                  const Divider(height: 1),
+                  ListTile(
+                    dense: true,
+                    title: Text(
+                      busy
+                          ? activity
+                          : '${visible.length} 项    已选 ${selected.length} 项',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: wide ? Text(quota[family] ?? '') : null,
+                  ),
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );

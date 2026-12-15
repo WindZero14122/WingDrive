@@ -1,8 +1,27 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <shellapi.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
+#include "resource.h"
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+constexpr UINT kTrayMessage = WM_APP + 72;
+NOTIFYICONDATAW TrayData(HWND window) {
+  NOTIFYICONDATAW data{};
+  data.cbSize = sizeof(data);
+  data.hWnd = window;
+  data.uID = 1;
+  data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  data.uCallbackMessage = kTrayMessage;
+  data.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+  wcscpy_s(data.szTip, L"WingDrive · 打开传输中心");
+  return data;
+}
+}
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +44,19 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  flutter::MethodChannel<flutter::EncodableValue> tray(
+      flutter_controller_->engine()->messenger(), "wingdrive/tray",
+      &flutter::StandardMethodCodec::GetInstance());
+  tray.SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() != "hide") { result->NotImplemented(); return; }
+    auto data = TrayData(GetHandle());
+    if (Shell_NotifyIconW(NIM_ADD, &data)) {
+      ShowWindow(GetHandle(), SW_HIDE);
+    } else {
+      ShowWindow(GetHandle(), SW_MINIMIZE);
+    }
+    result->Success();
+  });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -51,6 +83,17 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  static const UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+  if (message == WM_DESTROY || message == kTrayMessage || message == taskbar_created) {
+    if (message == kTrayMessage && lparam != WM_LBUTTONUP && lparam != WM_RBUTTONUP) return 0;
+    auto data = TrayData(hwnd);
+    Shell_NotifyIconW(NIM_DELETE, &data);
+    if (message != WM_DESTROY) {
+      if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
+      if (message == kTrayMessage) SetForegroundWindow(hwnd);
+      return 0;
+    }
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

@@ -45,6 +45,20 @@ type uploader struct {
 	ctx       context.Context
 }
 
+type UploadCheckpoint struct {
+	UploadID, MD5, Parent string
+	Parts                 int
+}
+type uploadKey struct{}
+type tracking struct {
+	saved UploadCheckpoint
+	save  func(UploadCheckpoint) error
+}
+
+func TrackUpload(ctx context.Context, saved UploadCheckpoint, save func(UploadCheckpoint) error) context.Context {
+	return context.WithValue(ctx, uploadKey{}, &tracking{saved, save})
+}
+
 func newUploader(api *Client, profile uploadProfile) *uploader {
 	return &uploader{api: api, profile: profile, uploadURL: defaultUploadURL, ctx: context.Background()}
 }
@@ -77,6 +91,17 @@ func (u *uploader) Write(source pkg.Source) error {
 	if err := u.validate(source); err != nil {
 		return err
 	}
+	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
+	if track != nil && track.saved.UploadID != "" {
+		cp := track.saved
+		if cp.MD5 != source.MD5() || cp.Parent != source.ParentID() || cp.Parts < 0 || cp.Parts > source.SliceCount() {
+			return ErrSourceChanged
+		}
+		if err := u.uploadParts(source, cp.UploadID); err != nil {
+			return err
+		}
+		return u.commitUpload(source, cp.UploadID, true)
+	}
 	session, err := u.initUpload(source)
 	if err != nil {
 		return err
@@ -86,6 +111,12 @@ func (u *uploader) Write(source pkg.Source) error {
 	}
 	if instant, ok := source.(pkg.InstantSource); ok && instant.InstantOnly() {
 		return errors.New("服务端未命中秒传，无法在没有本地文件的情况下上传")
+	}
+	if track != nil {
+		track.saved = UploadCheckpoint{session.UploadFileId, source.MD5(), source.ParentID(), 0}
+		if err := track.save(track.saved); err != nil {
+			return err
+		}
 	}
 	if err := u.uploadParts(source, session.UploadFileId); err != nil {
 		return err
@@ -246,11 +277,20 @@ type uploadURLResp struct {
 
 func (r *uploadURLResp) GetCode() string { return r.Code }
 
+var ErrSourceChanged = errors.New("upload source changed")
+
+const UploadPartSize = pkg.SliceSize
+
 func (u *uploader) uploadParts(source pkg.Source, uploadID string) error {
 	if os.Getenv("EXE_MODE") == "1" {
 		log.Println("start upload", source.Name())
 	}
-	for index := 0; index < source.SliceCount(); index++ {
+	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
+	start := 0
+	if track != nil {
+		start = track.saved.Parts
+	}
+	for index := start; index < source.SliceCount(); index++ {
 		part := source.Part(int64(index))
 		if part == nil {
 			return fmt.Errorf("upload part %d is nil", index+1)
@@ -266,6 +306,12 @@ func (u *uploader) uploadParts(source pkg.Source, uploadID string) error {
 		}
 		if err := u.putPart(part, target); err != nil {
 			return err
+		}
+		if track != nil {
+			track.saved.Parts = index + 1
+			if err := track.save(track.saved); err != nil {
+				return err
+			}
 		}
 	}
 	if os.Getenv("EXE_MODE") == "1" {

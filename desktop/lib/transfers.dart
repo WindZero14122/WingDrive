@@ -1,0 +1,412 @@
+part of 'main.dart';
+
+const jobLabels = {
+  'queued': '等待中',
+  'running': '传输中',
+  'paused': '已暂停',
+  'pausing': '正在暂停',
+  'failed': '失败',
+  'done': '已完成',
+};
+bool activeJob(Map j) =>
+    const {'queued', 'running', 'pausing'}.contains(j['State']);
+
+extension Transfers on _DriveState {
+  Future<void> handleClose() async {
+    if (closing) return;
+    if (busy && signed) {
+      notice('请等待当前操作结束');
+      return;
+    }
+    closing = true;
+    try {
+      if (jobs.any(activeJob)) {
+        final background = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('仍有任务正在传输'),
+            content: const Text('后台继续时，可从系统托盘打开传输中心。暂停退出后，重启可手动继续。'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('暂停并退出'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('后台继续'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || background == null) return;
+        if (background) {
+          update(() => transferView = true);
+          await const MethodChannel(
+            'wingdrive/tray',
+          ).invokeMethod<void>('hide');
+          return;
+        }
+        update(() {
+          busy = true;
+          activity = '正在保存传输进度';
+        });
+        final watch = Stopwatch()..start();
+        applyJobs(await core!.call('pauseAll'));
+        while (mounted && jobs.any(activeJob)) {
+          if (watch.elapsed.inSeconds >= 15) throw '暂停仍在进行，请稍后再退出';
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          if (mounted) applyJobs(await core!.call('jobs'));
+        }
+      }
+      if (mounted) await windowManager.destroy();
+    } catch (e) {
+      if (mounted) notice(e is String ? e : '无法退出，请稍后重试');
+    } finally {
+      closing = false;
+      if (mounted && busy) update(() => busy = false);
+    }
+  }
+
+  Map<String, dynamic> downloadSpec(Map e, String local) => {
+    'Family': family,
+    'Path': child(path, e['Name']),
+    'Local': local,
+    'ID': e['ID'],
+    'Size': e['Size'],
+  };
+  Future<void> uploadFiles(List<XFile> files) async {
+    if (!mounted || files.isEmpty) return;
+    if (files.any((f) => f is DropItemDirectory)) throw '请直接选择文件上传，暂不支持拖入文件夹';
+    await enqueue([
+      for (final f in files)
+        {'Upload': true, 'Family': family, 'Path': path, 'Local': f.path},
+    ]);
+  }
+
+  Future<void> downloadFiles(List<Map> items) async {
+    if (items.length == 1) return download(items.single['Name']);
+    final dir = await getDirectoryPath();
+    if (dir == null || !mounted) return;
+    final invalid = RegExp(
+      r'[<>:"/\\|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+      caseSensitive: false,
+    );
+    if (items.any((e) => invalid.hasMatch(e['Name'])))
+      throw '包含 Windows 不支持的文件名，请单独另存为';
+    await enqueue([
+      for (final e in items) downloadSpec(e, '$dir\\${e['Name']}'),
+    ]);
+  }
+
+  Future<void> enqueue(List<Map<String, dynamic>> tasks) async {
+    final result = await core!.call('enqueue', options: {'Tasks': tasks});
+    if (!mounted) return;
+    applyJobs(result);
+    notice('已加入传输中心，共 ${tasks.length} 项');
+  }
+
+  void applyJobs(List result, {bool initial = false}) {
+    final updated = result.cast<Map>();
+    final previous = {for (final j in jobs) j['Key']: j['State']};
+    final finished = updated.where(
+      (j) => j['State'] == 'done' && previous[j['Key']] != 'done' && !initial,
+    );
+    for (final j in finished) {
+      if (j['Upload']) {
+        quota.remove(j['Family']);
+        pendingRefresh.add((j['Family'] as String, j['Path'] as String));
+      }
+    }
+    update(() {
+      jobs = updated;
+      jobError = null;
+    });
+  }
+
+  Future<void> pollJobs({bool initial = false}) async {
+    final c = core;
+    if (c == null || !mounted || !signed) return;
+    if (!initial) {
+      if (closing ||
+          busy ||
+          !c.idle ||
+          ModalRoute.of(context)?.isCurrent != true)
+        return;
+      if (!transferView &&
+          pendingRefresh.contains((family, path)) &&
+          selected.isEmpty) {
+        pendingRefresh.remove((family, path));
+        await run('正在刷新文件', () => load(family, path));
+        return;
+      }
+      if (!jobs.any(activeJob)) return;
+    }
+    try {
+      final result = await c.call('jobs');
+      if (mounted && core == c) applyJobs(result, initial: initial);
+    } catch (e) {
+      if (mounted && core == c)
+        update(() => jobError = e is String ? e : '无法读取传输记录');
+    }
+  }
+
+  void taskAction(String op, [Map? job]) {
+    run('更新传输任务', () async {
+      if ((op == 'discard' || op == 'restart') && job?['State'] != 'done') {
+        final yes = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(op == 'restart' ? '重新开始？' : '移除任务？'),
+            content: Text('将丢弃此任务的断点，不会删除源文件。\n${job!['Local']}'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('确定'),
+              ),
+            ],
+          ),
+        );
+        if (yes != true || !mounted) return;
+      }
+      try {
+        final result = await core!.call(
+          op,
+          options: job == null ? {} : {'ID': job['Key']},
+        );
+        if (mounted) applyJobs(result);
+      } catch (e) {
+        if (mounted) update(() => jobError = e is String ? e : '无法更新任务');
+      }
+    });
+  }
+
+  Widget transferLink(bool wide) {
+    final active = jobs.where(activeJob).length;
+    final failed = jobError != null || jobs.any((j) => j['State'] == 'failed');
+    return ListTile(
+      selected: transferView,
+      selectedTileColor: Theme.of(context).colorScheme.primaryContainer,
+      leading: Icon(
+        failed ? Icons.error_outline : Icons.swap_vert,
+        color: failed ? Theme.of(context).colorScheme.error : null,
+      ),
+      title: const Text('传输中心'),
+      trailing: active == 0 ? null : Text('$active'),
+      onTap: busy
+          ? null
+          : () {
+              if (!wide) Navigator.pop(context);
+              update(() {
+                transferView = true;
+                jobFilter = '全部';
+              });
+            },
+    );
+  }
+
+  Widget transferPanel(bool wide) {
+    final colors = Theme.of(context).colorScheme;
+    final visible = jobs
+        .where(
+          (j) => switch (jobFilter) {
+            '上传' => j['Upload'] as bool,
+            '下载' => !j['Upload'],
+            '未完成' => j['State'] != 'done',
+            '已完成' => j['State'] == 'done',
+            _ => true,
+          },
+        )
+        .toList()
+        .reversed
+        .toList();
+    return Column(
+      children: [
+        Row(
+          children: [
+            if (!wide) const DrawerButton(),
+            IconButton(
+              tooltip: '返回文件夹',
+              onPressed: () => update(() => transferView = false),
+              icon: const Icon(Icons.arrow_back),
+            ),
+            Expanded(
+              child: Text(
+                '传输中心',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            IconButton(
+              tooltip: '刷新传输记录',
+              onPressed: busy ? null : () => taskAction('jobs'),
+              icon: const Icon(Icons.refresh),
+            ),
+            IconButton(
+              tooltip: '全部暂停',
+              onPressed: busy || !jobs.any(activeJob)
+                  ? null
+                  : () => taskAction('pauseAll'),
+              icon: const Icon(Icons.pause_circle_outline),
+            ),
+            IconButton(
+              tooltip: '全部继续',
+              onPressed: busy || !jobs.any((j) => j['State'] == 'paused')
+                  ? null
+                  : () => taskAction('resumeAll'),
+              icon: const Icon(Icons.play_circle_outline),
+            ),
+            IconButton(
+              tooltip: '清除已完成',
+              onPressed: busy || !jobs.any((j) => j['State'] == 'done')
+                  ? null
+                  : () => taskAction('clearDone'),
+              icon: const Icon(Icons.clear_all),
+            ),
+          ],
+        ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final name in ['全部', '下载', '上传', '未完成', '已完成'])
+                  TextButton(
+                    onPressed: () => update(() => jobFilter = name),
+                    style: TextButton.styleFrom(
+                      foregroundColor: jobFilter == name
+                          ? colors.primary
+                          : colors.onSurfaceVariant,
+                    ),
+                    child: Text(
+                      name,
+                      style: TextStyle(
+                        fontWeight: jobFilter == name
+                            ? FontWeight.bold
+                            : FontWeight.normal,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const Divider(height: 1),
+        if (jobError != null)
+          ListTile(
+            leading: Icon(Icons.error_outline, color: colors.error),
+            title: Text(jobError!),
+            trailing: IconButton(
+              onPressed: () => update(() => jobError = null),
+              icon: const Icon(Icons.close),
+            ),
+          ),
+        Expanded(
+          child: visible.isEmpty
+              ? const Center(child: Text('暂无传输任务'))
+              : ListView.separated(
+                  itemCount: visible.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, i) => jobRow(visible[i]),
+                ),
+        ),
+        const Divider(height: 1),
+        ListTile(
+          dense: true,
+          title: Text(
+            '传输中 ${jobs.where((j) => j['State'] == 'running').length}    等待 ${jobs.where((j) => j['State'] == 'queued').length}    失败 ${jobs.where((j) => j['State'] == 'failed').length}',
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget jobRow(Map j) {
+    final colors = Theme.of(context).colorScheme;
+    final bool upload = j['Upload'];
+    final String state = j['State'], local = j['Local'], remote = j['Path'];
+    final String name = upload
+        ? local.split(RegExp(r'[/\\]')).last
+        : remote.split('/').last;
+    final total = j['Size'] as int, done = j['Done'] as int;
+    final progress = total == 0
+        ? (state == 'done' ? 1.0 : 0.0)
+        : (done / total).clamp(0.0, 1.0);
+    final location =
+        '${spaces[j['Family']] ?? '家庭云'}:/${remote == '.' ? '' : remote}';
+    Widget button(String label, String op, IconData icon) => IconButton(
+      tooltip: label,
+      onPressed: busy ? null : () => taskAction(op, j),
+      icon: Icon(icon, size: 20),
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
+      child: Row(
+        children: [
+          Icon(
+            upload ? Icons.upload_outlined : Icons.download_outlined,
+            color: colors.primary,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Tooltip(
+                  message: '$location\n$local',
+                  child: Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Text(
+                  upload ? location : local,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 7),
+                LinearProgressIndicator(
+                  value: progress,
+                  color: state == 'failed'
+                      ? colors.error
+                      : state == 'done'
+                      ? const Color(0xff268459)
+                      : colors.primary,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${jobLabels[state]}   ${sizeText(done)} / ${sizeText(total)}   ${(progress * 100).toStringAsFixed(1)}%',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                if (state == 'failed')
+                  Text(j['Error'], style: TextStyle(color: colors.error)),
+              ],
+            ),
+          ),
+          if (state == 'running' || state == 'queued')
+            button('暂停', 'pause', Icons.pause)
+          else if (state != 'pausing') ...[
+            if (state == 'paused' || state == 'failed')
+              button(
+                state == 'failed' ? '重试' : '继续',
+                'resume',
+                Icons.play_arrow,
+              ),
+            if (state == 'failed') button('重新开始', 'restart', Icons.restart_alt),
+            button('移除任务', 'discard', Icons.close),
+          ],
+        ],
+      ),
+    );
+  }
+}

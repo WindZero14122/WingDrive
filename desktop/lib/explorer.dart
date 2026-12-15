@@ -340,58 +340,6 @@ extension Explorer on _DriveState {
     return ascending ? c : -c;
   }
 
-  Future<void> uploadFiles(List<XFile> files) async {
-    if (files.isEmpty || !mounted) return;
-    var done = 0;
-    try {
-      for (final file in files) {
-        if (!mounted) return;
-        update(
-          () => activity = '正在上传 ${done + 1}/${files.length}   ${file.name}',
-        );
-        await core!.call(
-          'upload',
-          path: path,
-          family: family,
-          local: file.path,
-        );
-        done++;
-      }
-    } finally {
-      if (mounted && done > 0) {
-        quota.remove(family);
-        await load(family, path);
-      }
-    }
-    if (mounted) notice('已上传 $done 个文件');
-  }
-
-  Future<void> downloadFiles(List<Map> items) async {
-    if (items.length == 1) return download(items.single['Name']);
-    final dir = await getDirectoryPath();
-    if (dir == null || !mounted) return;
-    final invalid = RegExp(
-      r'[<>:"/\\|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
-      caseSensitive: false,
-    );
-    if (items.any((e) => invalid.hasMatch(e['Name'])))
-      throw '包含 Windows 不支持的文件名，请单独另存为';
-    var done = 0;
-    for (final e in items) {
-      if (!mounted) return;
-      final String name = e['Name'];
-      update(() => activity = '正在下载 ${done + 1}/${items.length}   $name');
-      await core!.call(
-        'download',
-        family: family,
-        path: child(path, name),
-        local: '$dir\\$name',
-      );
-      done++;
-    }
-    if (mounted) notice('已下载 $done 个文件');
-  }
-
   Future<void> mutate(
     String op,
     List<Map> items, {

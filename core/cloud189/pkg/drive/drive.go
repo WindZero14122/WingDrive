@@ -235,6 +235,13 @@ func (f *FS) Download(ctx context.Context, name string, w io.Writer) (Entry, err
 	return entry, err
 }
 
+func (f *FS) OpenRange(ctx context.Context, e Entry, offset int64) (io.ReadCloser, error) {
+	if e == nil || e.IsDir() || offset < 0 || offset >= e.Size() {
+		return nil, fs.ErrInvalid
+	}
+	return f.backend.Open(ctx, e, offset)
+}
+
 func (f *FS) DownloadURL(ctx context.Context, name string) (*url.URL, error) {
 	return f.CheckedURL(ctx, name, "")
 }

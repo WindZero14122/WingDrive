@@ -19,6 +19,7 @@ import (
 )
 
 type request struct {
+	Tasks                           []transferSpec
 	ID                              string
 	Op, Family, Path, Local, Target string
 	TargetFamily                    *string
@@ -33,6 +34,7 @@ type item struct {
 	Modified string
 }
 type session struct {
+	queue  *transferQueue
 	store  vault
 	client *app.Client
 	emit   func(any)
@@ -70,6 +72,12 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, errQueue):
+				message = "传输记录无法读取或保存，请检查磁盘和其他客户端窗口"
+			case errors.Is(err, errRunning):
+				message = "请先暂停正在传输的任务"
+			case errors.Is(err, errDuplicate):
+				message = "已有相同目标的未完成任务"
 			case errors.Is(err, errPreview):
 				message = "文件过大或格式不支持，请下载后打开"
 			case errors.Is(err, errPins):
@@ -106,6 +114,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	timeout := 45 * time.Second
 	if r.Op == "login" {
 		s.store.pins = nil
+		s.store.queueID = ""
 		timeout = 2 * time.Minute
 	}
 	if r.Op == "upload" || r.Op == "download" {
@@ -126,6 +135,17 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		s.attach(c)
 		return true, nil
 	case "logout":
+		if s.queue == nil && s.client != nil {
+			if _, err := s.transfers(parent, request{Op: "jobs"}); err != nil {
+				return nil, err
+			}
+		}
+		if s.queue != nil {
+			if err := s.queue.logout(); err != nil {
+				return nil, err
+			}
+			s.queue = nil
+		}
 		if err := s.store.clear(); err != nil {
 			return nil, err
 		}
@@ -146,6 +166,10 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	}
 	if s.client == nil {
 		return nil, fs.ErrPermission
+	}
+	switch r.Op {
+	case "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll":
+		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {
 		return s.store.pins, nil

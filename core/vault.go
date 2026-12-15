@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/gowsp/cloud189/pkg/app"
 	"io/fs"
 	"os"
@@ -16,6 +18,7 @@ type vault struct {
 	file     string
 	previous []byte
 	pins     []location
+	queueID  string
 }
 
 type location struct{ Family, Path string }
@@ -86,9 +89,16 @@ func (v *vault) load() (*app.Client, error) {
 		return nil, errStorage
 	}
 	v.previous = encrypted
-	var extra struct{ WingDrivePins []location }
+	var extra struct {
+		WingDrivePins  []location
+		WingDriveQueue string
+	}
 	if json.Unmarshal(data, &extra) == nil {
 		v.pins = extra.WingDrivePins
+		v.queueID = extra.WingDriveQueue
+	}
+	if !validToken(v.queueID) {
+		v.queueID = fmt.Sprintf("%x", sha256.Sum256(encrypted))[:32]
 	}
 	return c, nil
 }
@@ -103,7 +113,7 @@ func (v *vault) save(c *app.Client) error {
 	}
 	defer clear(data)
 	// Keep the original session JSON readable by earlier WingDrive builds.
-	if len(v.pins) > 0 {
+	if len(v.pins) > 0 || v.queueID != "" {
 		var fields map[string]json.RawMessage
 		if err = json.Unmarshal(data, &fields); err != nil {
 			return err
@@ -112,6 +122,7 @@ func (v *vault) save(c *app.Client) error {
 		if err != nil {
 			return err
 		}
+		fields["WingDriveQueue"], _ = json.Marshal(v.queueID)
 		data, err = json.Marshal(fields)
 		if err != nil {
 			return err
@@ -122,7 +133,19 @@ func (v *vault) save(c *app.Client) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(v.file)
+	if err = writeAtomic(v.file, encrypted); err != nil {
+		return err
+	}
+	v.previous = encrypted
+	if v.queueID == "" {
+		v.queueID = fmt.Sprintf("%x", sha256.Sum256(encrypted))[:32]
+	}
+	return nil
+}
+
+func writeAtomic(file string, encrypted []byte) error {
+	dir := filepath.Dir(file)
+	var err error
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -141,10 +164,9 @@ func (v *vault) save(c *app.Client) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(tmp.Name(), v.file); err != nil {
+	if err = os.Rename(tmp.Name(), file); err != nil {
 		return err
 	}
-	v.previous = encrypted
 	return nil
 }
 
@@ -158,5 +180,6 @@ func (v *vault) clear() error {
 	}
 	v.previous = nil
 	v.pins = nil
+	v.queueID = ""
 	return nil
 }

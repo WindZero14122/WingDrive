@@ -12,6 +12,26 @@ import (
 	"testing"
 )
 
+func TestExclusiveQueue(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "tasks.lock")
+	first, err := queueLock(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := queueLock(name); err == nil {
+		other.Close()
+		t.Fatal("concurrent writer")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := queueLock(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Close()
+}
+
 func TestSessionLifecycle(t *testing.T) {
 	if os.Getenv("WING_TEST_CHILD") == "1" {
 		s := session{store: defaultVault()}

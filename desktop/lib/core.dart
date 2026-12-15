@@ -7,7 +7,7 @@ class Core {
   Completer<dynamic>? _pending;
   void Function(String)? _onCode;
   bool _closed = false;
-  bool _thumbnailPending = false;
+  bool _backgroundPending = false;
   bool get idle => !_closed && _pending == null;
 
   Future<void> start() async {
@@ -34,7 +34,7 @@ class Core {
               }
               final pending = _pending;
               _pending = null;
-              _thumbnailPending = false;
+              _backgroundPending = false;
               if (msg['error'] != null) {
                 pending?.completeError(msg['error']);
               } else {
@@ -57,16 +57,16 @@ class Core {
     Map<String, dynamic> options = const {},
     void Function(String)? onCode,
   }) async {
-    if (_thumbnailPending) {
+    if (_backgroundPending) {
       try {
         await _pending?.future;
       } catch (_) {
-        /* A missing thumbnail must not fail the next user action. */
+        /* Polling errors do not belong to the next user action. */
       }
     }
     if (_closed || _process == null) throw '连接已关闭，请重新登录';
     if (_pending != null) throw '正在处理上一项操作';
-    _thumbnailPending = op == 'thumb';
+    _backgroundPending = op == 'thumb' || op == 'jobs';
     _onCode = onCode;
     final pending = _pending = Completer<dynamic>();
     _process!.stdin.add(
