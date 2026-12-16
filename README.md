@@ -1,6 +1,8 @@
 # WingDrive 0.5.2 (Windows x64 开发预览)
 
-天翼云盘第三方客户端。解压 `dist/WingDrive-windows-x64.zip` 后运行 `WingDrive.exe`，保留同目录的 `wing-core.exe`、DLL 和 data。首次扫码后，Windows 当前用户的 DPAPI 加密会话保存在 `%LOCALAPPDATA%\WingDrive\session.v1.dpapi`，不保存密码。关窗后重启自动恢复；点击“退出登录”清除本机保存的会话。网络失败可刷新，服务端登录失效时请退出并重新扫码。
+天翼云盘第三方客户端。安装版运行 `dist/WingDrive-0.5.2-windows-x64-setup.exe`，仅安装给当前用户；便携版解压 `dist/WingDrive-windows-x64.zip` 后运行 `WingDrive.exe`，保留同目录的 `wing-core.exe`、DLL 和 data。更新前请退出客户端，安装版与便携版使用独立程序目录，共用当前 Windows 用户的本地数据。两种包均未签名。
+
+首次扫码后，Windows 当前用户的 DPAPI 加密会话保存在 `%LOCALAPPDATA%\WingDrive\session.v1.dpapi`，不保存密码。关窗后重启自动恢复；卸载保留本地数据。若要清除账号，请在卸载前分别退出登录。网络失败可刷新，服务端登录失效时请退出并重新扫码。
 
 `desktop/` 是独立 Flutter 入口，复用红枫 Windows runner。`core/` 是随包启动的 Go 核心，通过标准输入输出收发 JSON，不开放本地 HTTP 端口。
 
@@ -36,10 +38,12 @@
 1. 文件管理：补充账户资料和完整设置。
 2. 传输：队列存储扩展与 SQLite 迁移评估。
 3. 实际核验个人云分享与回收站，确认家庭云接口支持范围。
-4. Windows 集成：磁盘挂载、更新、安装包。
+4. Windows 集成：磁盘挂载、更新、安装与卸载实机验收。
 5. Android 另行适配共享核心和 Flutter 界面、后台传输、相册备份和系统分享。
 
 ## Windows 构建
+
+可用 PowerShell 7 和 Inno Setup 6 编译安装版。在下方构建命令追加 `-InnoCompiler 'D:\Inno Setup\ISCC.exe'`，或保留 Release 目录和对应 ZIP，运行 `./installer/build.ps1 -Compiler 'D:\Inno Setup\ISCC.exe'`。打包前逐文件核对 SHA-256，完成后核对安装程序版本。脚本不会运行安装程序。
 
 使用 Go 1.26、Flutter 3.47.5、Visual Studio 2022 C++ 桌面工具和 Windows SDK。需要允许 Flutter 创建插件符号链接。运行 `./build-windows.ps1`，未注册的 Build Tools 可用 `./build-windows.ps1 -VcVars 'D:\AgentTools\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat'`。优先使用 `.work/go` 和 `.work/flutter`，否则从 PATH 查找。测试：
 

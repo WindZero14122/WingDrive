@@ -1,4 +1,4 @@
-param([string]$VcVars)
+param([string]$VcVars, [string]$InnoCompiler)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if(Test-Path .work/go/bin/go.exe){
@@ -32,3 +32,6 @@ try {
     New-Item -Force -ItemType Directory ../dist | Out-Null
     Compress-Archive "$dest/*" ../dist/WingDrive-windows-x64.zip -Force
 }finally{Pop-Location}
+if ($InnoCompiler) {
+    & "$PSScriptRoot/installer/build.ps1" -Compiler $InnoCompiler
+}
