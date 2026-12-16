@@ -1,6 +1,13 @@
 # Binaries for programs and plugins
 /.work/
 /desktop/build/
+/desktop/android/.gradle/
+/desktop/android/build/
+/desktop/android/.kotlin/
+/desktop/android/local.properties
+/desktop/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+*.jks
+*.keystore
 /desktop/.dart_tool/
 /desktop/.flutter-plugins-dependencies
 *.exe

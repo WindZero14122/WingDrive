@@ -1,0 +1,432 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'core.dart';
+
+void main() => runApp(const MobileDrive());
+
+class MobileDrive extends StatelessWidget {
+  const MobileDrive({super.key, this.create});
+  final Core Function()? create;
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xff1463d6),
+        surface: Colors.white,
+      ),
+      scaffoldBackgroundColor: Colors.white,
+    ),
+    home: _Browser(create ?? Core.new),
+  );
+}
+
+class _Browser extends StatefulWidget {
+  const _Browser(this.create);
+  final Core Function() create;
+  @override
+  State<_Browser> createState() => _BrowserState();
+}
+
+class _BrowserState extends State<_Browser> {
+  Core? core;
+  bool signed = false, busy = false;
+  String? qr, error;
+  String family = '', path = '.';
+  Map<String, String> spaces = {'': '个人云'};
+  List entries = [];
+  @override
+  void initState() {
+    super.initState();
+    connect();
+  }
+
+  @override
+  void dispose() {
+    core?.close();
+    super.dispose();
+  }
+
+  Future<void> connect() async {
+    core?.close();
+    final c = core = widget.create();
+    setState(() {
+      busy = true;
+      signed = false;
+      qr = error = null;
+      entries = [];
+      family = '';
+      path = '.';
+      spaces = {'': '个人云'};
+    });
+    try {
+      await c.start();
+      if (!mounted || core != c) return;
+      if (await c.call('restore') != true) {
+        await c.call(
+          'login',
+          onCode: (url) {
+            if (mounted && core == c) setState(() => qr = url);
+          },
+        );
+      }
+      if (!mounted || core != c) return;
+      setState(() {
+        signed = true;
+        qr = null;
+      });
+      await load('', '.');
+    } catch (e) {
+      if (mounted && core == c)
+        setState(() {
+          busy = false;
+          qr = null;
+          error = e is String ? e : '无法启动云盘，请重试';
+        });
+    }
+  }
+
+  Future<void> run(Future<void> Function() action) async {
+    final c = core;
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      await action();
+    } catch (e) {
+      if (mounted && core == c)
+        setState(() => error = e is String ? e : '操作失败，请重试');
+    } finally {
+      if (mounted && core == c) setState(() => busy = false);
+    }
+  }
+
+  Future<void> load(String id, String dir) => run(() async {
+    final data = await core!.call('list', family: id, path: dir) as List;
+    final sorted = List.of(data)
+      ..sort(
+        (a, b) => a['Dir'] == b['Dir']
+            ? (a['Name'] as String).compareTo(b['Name'])
+            : a['Dir']
+            ? -1
+            : 1,
+      );
+    if (mounted)
+      setState(() {
+        entries = sorted;
+        family = id;
+        path = dir;
+      });
+  });
+
+  Future<void> selectSpace() async {
+    final choices = {'': '个人云'};
+    await run(() async {
+      final data = await core!.call('families') as List? ?? [];
+      for (final row in data) {
+        final id = '${row['familyId']}';
+        final name = row['remarkName'] as String? ?? '';
+        choices[id] = name.isEmpty ? '家庭云 $id' : name;
+      }
+    });
+    if (!mounted) return;
+    final id = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            for (final e in choices.entries)
+              ListTile(
+                leading: Icon(
+                  e.key.isEmpty ? Icons.person_outline : Icons.group_outlined,
+                ),
+                title: Text(e.value),
+                selected: e.key == family,
+                onTap: () => Navigator.pop(context, e.key),
+              ),
+            if (choices.length == 1) ListTile(title: Text(error ?? '暂无家庭云')),
+          ],
+        ),
+      ),
+    );
+    if (id != null && mounted) {
+      spaces.addAll(choices);
+      await load(id, '.');
+    }
+  }
+
+  Future<void> logout() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('退出当前账号？'),
+        content: const Text('将清除这台设备上的登录状态、收藏和传输记录。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('退出登录'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await run(() async {
+      await core!.call('logout');
+    });
+    if (mounted && error == null) await connect();
+  }
+
+  String get parent =>
+      path.contains('/') ? path.substring(0, path.lastIndexOf('/')) : '.';
+  Future<void> open(Map item) async {
+    final name = item['Name'] as String;
+    final target = path == '.' ? name : '$path/$name';
+    if (item['Dir']) {
+      await load(family, target);
+      return;
+    }
+    final ext = name.split('.').last.toLowerCase();
+    final image = {'png', 'jpg', 'jpeg', 'gif'}.contains(ext);
+    final text = {
+      'txt',
+      'md',
+      'json',
+      'log',
+      'csv',
+      'dart',
+      'go',
+      'c',
+      'py',
+      'xml',
+    }.contains(ext);
+    await run(() async {
+      Widget view = Center(
+        child: SelectableText(
+          '$name\n${item['Size']} 字节\n${item['Modified']}',
+          textAlign: TextAlign.center,
+        ),
+      );
+      if (image || text) {
+        final data = await core!.call(
+          image ? 'image' : 'text',
+          path: target,
+          family: family,
+          options: {'ID': item['ID']},
+        );
+        view = image
+            ? InteractiveViewer(
+                maxScale: 6,
+                child: Center(
+                  child: Image.memory(
+                    base64Decode(data),
+                    cacheWidth: 2048,
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, e, s) => const Text('图片无法显示'),
+                  ),
+                ),
+              )
+            : SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: SelectableText(
+                  '${data['text']}${data['truncated'] == true ? '\n（仅显示前 256 KiB）' : ''}',
+                ),
+              );
+      }
+      if (mounted)
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => Scaffold(
+              appBar: AppBar(title: Text(name)),
+              body: SafeArea(child: view),
+            ),
+          ),
+        );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!signed)
+      return Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.cloud_outlined,
+                    color: Color(0xff1463d6),
+                    size: 54,
+                  ),
+                  const Text(
+                    'WingDrive',
+                    style: TextStyle(fontSize: 26, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 24),
+                  SizedBox.square(
+                    dimension: 208,
+                    child: Center(
+                      child: error != null
+                          ? Text(error!, textAlign: TextAlign.center)
+                          : qr == null
+                          ? const CircularProgressIndicator()
+                          : Image.network(
+                              qr!,
+                              filterQuality: FilterQuality.none,
+                              errorBuilder: (_, e, s) => const Text('二维码加载失败'),
+                            ),
+                    ),
+                  ),
+                  if (qr != null) const Text('使用另一台设备上的天翼云盘扫码确认'),
+                  TextButton.icon(
+                    onPressed: busy && qr == null ? null : connect,
+                    icon: const Icon(Icons.refresh),
+                    label: Text(qr == null ? '重试' : '刷新二维码'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    return PopScope(
+      canPop: path == '.',
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && !busy) load(family, parent);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: path == '.'
+              ? null
+              : BackButton(onPressed: busy ? null : () => load(family, parent)),
+          title: TextButton(
+            onPressed: busy ? null : selectSpace,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    spaces[family]!,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const Icon(Icons.expand_more),
+              ],
+            ),
+          ),
+          actions: [
+            IconButton(
+              tooltip: '刷新',
+              onPressed: busy ? null : () => load(family, path),
+              icon: const Icon(Icons.refresh),
+            ),
+            PopupMenuButton(
+              enabled: !busy,
+              onSelected: (_) => logout(),
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'logout', child: Text('退出登录')),
+              ],
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        path == '.' ? '全部文件' : path.replaceAll('/', ' / '),
+                        textAlign: TextAlign.left,
+                        overflow: TextOverflow.ellipsis,
+                        maxLines: 1,
+                      ),
+                    ),
+                    Text('${entries.length} 项'),
+                  ],
+                ),
+              ),
+              if (busy)
+                const LinearProgressIndicator(minHeight: 2)
+              else
+                const Divider(height: 2),
+              if (error != null)
+                ListTile(
+                  title: Text(error!),
+                  trailing: IconButton(
+                    tooltip: '重新连接',
+                    icon: const Icon(Icons.sync),
+                    onPressed: connect,
+                  ),
+                ),
+              Expanded(
+                child: RefreshIndicator(
+                  onRefresh: () async {
+                    if (!busy) await load(family, path);
+                  },
+                  child: ListView.builder(
+                    key: ValueKey((family, path)),
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    itemCount: entries.isEmpty ? 1 : entries.length,
+                    itemBuilder: (_, i) {
+                      if (entries.isEmpty)
+                        return Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(36),
+                            child: Text(busy || error != null ? '' : '文件夹为空'),
+                          ),
+                        );
+                      final row = entries[i];
+                      final dir = row['Dir'] as bool;
+                      return ListTile(
+                        enabled: !busy,
+                        leading: Icon(
+                          dir
+                              ? Icons.folder_rounded
+                              : Icons.insert_drive_file_outlined,
+                          size: 34,
+                          color: dir
+                              ? const Color(0xffeba82f)
+                              : const Color(0xff3574be),
+                        ),
+                        title: Text(
+                          row['Name'],
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          '${row['Modified']}${dir ? '' : '  ·  ${row['Size']} B'}',
+                        ),
+                        trailing: dir ? const Icon(Icons.chevron_right) : null,
+                        onTap: () => open(row),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

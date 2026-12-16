@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/services.dart';
 
 class Core {
   Process? _process;
@@ -18,7 +19,9 @@ class Core {
     final file = File(
       Platform.resolvedExecutable,
     ).parent.uri.resolve('wing-core.exe');
-    final p = await Process.start(file.toFilePath(), []);
+    final p = Platform.isAndroid
+        ? await _android()
+        : await Process.start(file.toFilePath(), []);
     if (_closed) {
       p.kill();
       return;
@@ -51,6 +54,37 @@ class Core {
           onDone: close,
           onError: (_) => close(),
         );
+  }
+
+  Future<Process> _android() async {
+    final config = (await const MethodChannel(
+      'wingdrive/mobile',
+    ).invokeMapMethod<String, dynamic>('bootstrap'))!;
+    final root = config['root'] as String;
+    final key = config['key'] as Uint8List;
+    Process? child;
+    try {
+      if (key.length != 32) throw const FormatException();
+      child = await Process.start(
+        config['exe'] as String,
+        [],
+        workingDirectory: root,
+        environment: {
+          'XDG_CACHE_HOME': root,
+          'HOME': root,
+          'TMPDIR': root,
+          'WING_MOBILE_PIPE': '1',
+        },
+      );
+      child.stdin.add(key);
+      await child.stdin.flush();
+      return child;
+    } catch (_) {
+      child?.kill();
+      rethrow;
+    } finally {
+      key.fillRange(0, key.length, 0);
+    }
   }
 
   Future<dynamic> call(

@@ -50,7 +50,17 @@
 2. 传输：实机核验系统通知展示及点击恢复。
 3. 实际核验个人云分享与回收站，确认家庭云接口支持范围。
 4. Windows 集成：正式发布源、安装与卸载实机验收。
-5. Android 另行适配共享核心和 Flutter 界面、后台传输、相册备份和系统分享。
+5. Android：复核原生核心安全告警，验证 APK、扫码和重启恢复，再接入文件传输、后台服务、相册备份和系统分享。
+
+## Android 开发分支
+
+目前仅有源码，未通过安装和真机验收。`desktop/lib/mobile.dart` 是独立的 Flutter 手机入口，复用桌面端的 JSON 通信和 Go 云盘驱动。已实现扫码、恢复登录、退出确认、个人云与家庭云切换、目录浏览、下拉刷新、图片缩放和文本预览。扫码需要另一台设备上的天翼云盘 App。手机端尚未开放传输操作。
+
+Android 8.0 及以上、ARM64。系统 Keystore 保护应用数据密钥，密钥经匿名管道送入核心；应用私有的 `noBackupFilesDir` 内保存加密会话和按账号隔离的加密队列快照。沿用 `.dpapi` 文件名，但 Android 使用 AES-256-GCM，不与 Windows 交换账号文件。清除应用数据或卸载会丢失本机登录记录。
+
+**安全复核待办（2026-12-16）**：本机构建的 `libwingcore.so` 被火绒按 `Trojan/Linux.Agent.bok` 隔离，原因尚未确认。复核前不要安装、运行或分发，不要关闭防护或加入白名单。复核应包括工具链来源、源码及独立可信环境的构建结果，必要时联系安全厂商判定。
+
+构建入口为 `build-android.ps1`，使用项目 `.work` 下的 Go、Flutter 和 Pub 缓存、本机 JDK 17、Gradle 9、Android SDK 36、Build Tools 36.0.0 和 NDK 27.0.12077973。构建脚本检查 ELF 架构、16 KiB 对齐、APK 签名和包内核心哈希。预览包只使用调试签名，不是正式发布包。可在 `desktop` 目录单独执行 `flutter test --no-pub test/mobile_test.dart` 验证模拟界面，不启动原生核心。
 
 ## Windows 构建
 
