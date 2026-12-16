@@ -616,6 +616,17 @@ extension Transfers on _DriveState {
     );
   }
 
+  Future<void> openDownload(Map j, bool reveal) async {
+    try {
+      await core!.call(
+        reveal ? 'revealLocal' : 'openLocal',
+        options: {'ID': j['Key']},
+      );
+    } catch (_) {
+      if (mounted) notice(reveal ? '无法定位，请检查文件是否已移动' : '无法打开，请检查文件或默认应用设置');
+    }
+  }
+
   Widget jobRow(Map j) {
     final colors = Theme.of(context).colorScheme;
     final bool upload = j['Upload'];
@@ -694,6 +705,19 @@ extension Transfers on _DriveState {
           else if (state == 'running' || state == 'queued')
             button('暂停', 'pause', Icons.pause)
           else if (state != 'pausing') ...[
+            if (state == 'done' && !upload) ...[
+              if (j['CanOpen'] == true)
+                IconButton(
+                  tooltip: '用默认应用打开',
+                  onPressed: busy ? null : () => openDownload(j, false),
+                  icon: const Icon(Icons.open_in_new, size: 20),
+                ),
+              IconButton(
+                tooltip: '打开所在位置',
+                onPressed: busy ? null : () => openDownload(j, true),
+                icon: const Icon(Icons.folder_open, size: 20),
+              ),
+            ],
             if (state == 'paused' || state == 'failed')
               button(
                 state == 'failed' ? '重试' : '继续',

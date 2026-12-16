@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:file_selector/file_selector.dart';
 import 'core.dart';
+import 'document.dart';
+import 'pdf.dart';
 import 'dart:convert';
 import 'dart:async';
 import 'package:media_kit/media_kit.dart';

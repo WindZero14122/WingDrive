@@ -173,6 +173,16 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		return nil, fs.ErrPermission
 	}
 	switch r.Op {
+	case "openLocal", "revealLocal":
+		if s.queue == nil {
+			return nil, fs.ErrPermission
+		}
+		reveal := r.Op == "revealLocal"
+		name, err := s.queue.localTarget(r.ID, reveal)
+		if err != nil {
+			return nil, err
+		}
+		return nil, openLocal(name, reveal)
 	case "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits", "keepBoth", "skip", "replace":
 		return s.transfers(parent, r)
 	}
@@ -199,7 +209,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	switch r.Op {
 	case "space":
 		return d.Space(ctx)
-	case "image", "text", "thumb":
+	case "image", "text", "thumb", "pdf":
 		return s.preview(ctx, d, r)
 	case "stream":
 		if r.ID == "" {

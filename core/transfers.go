@@ -31,6 +31,7 @@ type transferSpec struct {
 	Size                    int64
 }
 type transferView struct {
+	CanOpen bool   `json:",omitempty"`
 	NewName string `json:",omitempty"`
 	transferSpec
 	Key, State, Error string
@@ -199,6 +200,7 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 	views := make([]transferView, 0, len(q.items))
 	for _, t := range q.items {
 		v := t.transferView
+		v.CanOpen = v.canOpen()
 		if t.Upload && t.State == "running" {
 			v.Done = min(t.Size, t.Done+t.sent)
 		}

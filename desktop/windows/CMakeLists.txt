@@ -52,6 +52,12 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
+add_executable(wing-pdf "runner/pdf.cpp")
+target_compile_features(wing-pdf PRIVATE cxx_std_17)
+target_compile_definitions(wing-pdf PRIVATE NOMINMAX)
+target_link_libraries(wing-pdf PRIVATE windowsapp)
+add_dependencies(${BINARY_NAME} wing-pdf)
+
 
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
@@ -83,7 +89,7 @@ endif()
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
 
-install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+install(TARGETS ${BINARY_NAME} wing-pdf RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"

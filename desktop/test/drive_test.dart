@@ -1,10 +1,13 @@
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wingdrive/core.dart';
+import 'package:wingdrive/document.dart';
 import 'package:wingdrive/main.dart';
 
 class Fake extends Core {
+  String noteName = 'notes.txt', noteText = '预览文字';
   bool gallery = false;
   final ops = <String>[];
   Map<String, dynamic>? mutation;
@@ -60,7 +63,7 @@ class Fake extends Core {
     }
     if (options.isNotEmpty) mutation = options;
     if (op == 'enqueue') return tasks;
-    if (op == 'text') return {'text': '预览文字', 'truncated': true};
+    if (op == 'text') return {'text': noteText, 'truncated': true};
     if (op == 'image' || op == 'thumb')
       return 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mNkAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
     if (gallery && op == 'list')
@@ -90,7 +93,7 @@ class Fake extends Core {
       return [
         {
           'ID': '2',
-          'Name': path == '.' ? 'notes.txt' : 'inside.txt',
+          'Name': path == '.' ? noteName : 'inside.txt',
           'Dir': false,
           'Size': 8,
           'Modified': '2026-12-15 12:10',
@@ -310,6 +313,80 @@ void main() {
     await t.tap(find.text(name));
     await t.pumpAndSettle();
   }
+
+  testWidgets('Markdown renders safely and can switch back to source', (
+    t,
+  ) async {
+    final fake = Fake()
+      ..noteName = '资料.MD'
+      ..noteText =
+          '# 文档标题\n\n![外部图](https://example.invalid/p.png)\n\n![本地图](file:///C:/local.png)';
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    await openFileByName(t, fake.noteName);
+    expect(find.text('文档标题', findRichText: true), findsOneWidget);
+    expect(find.text('[图片：外部图]', findRichText: true), findsOneWidget);
+    expect(find.text('[图片：本地图]', findRichText: true), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(DocumentView),
+        matching: find.byType(Image),
+      ),
+      findsNothing,
+    );
+    await t.tap(find.byTooltip('查看原文'));
+    await t.pumpAndSettle();
+    expect(find.text(fake.noteText), findsOneWidget);
+    await t.tap(find.byTooltip('排版预览'));
+    await t.pumpAndSettle();
+    expect(find.text('文档标题', findRichText: true), findsOneWidget);
+    expect(fake.ops.where((op) => op == 'text'), hasLength(1));
+  });
+  testWidgets('completed downloads use task IDs for Windows actions', (
+    t,
+  ) async {
+    final fake = Fake();
+    for (final name in ['report.pdf', 'setup.exe']) {
+      fake.tasks.add({
+        'Key': 'id-$name',
+        'Family': '',
+        'Local': name,
+        'Path': name,
+        'Size': 8,
+        'Done': 8,
+        'State': 'done',
+        'Upload': false,
+        'CanOpen': name.endsWith('.pdf'),
+      });
+    }
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    await t.tap(find.text('传输中心'));
+    await t.pumpAndSettle();
+    expect(find.byTooltip('打开所在位置'), findsNWidgets(2));
+    await t.tap(find.byTooltip('用默认应用打开'));
+    await t.pumpAndSettle();
+    expect(fake.mutation, {'ID': 'id-report.pdf'});
+    await t.tap(find.byTooltip('打开所在位置').first);
+    await t.pumpAndSettle();
+    expect(fake.ops, containsAllInOrder(['openLocal', 'revealLocal']));
+  });
+  test('highlighted spans survive background processing', () async {
+    const source = 'int main() { return 0; }';
+    final span = await compute(colorCode, (source, 'c', false));
+    expect(span.toPlainText(), source);
+    expect(span.children?.length, greaterThan(1));
+  });
+  test('code highlighting preserves source in light and dark themes', () {
+    for (final dark in [true, false]) {
+      for (final lang in codeLanguages.values.toSet()) {
+        const code = 'int main() { return 42; } // 测试\n';
+        final span = colorCode((code, lang, dark));
+        expect(span.toPlainText(), code, reason: lang);
+        if (lang == 'c') expect(span.children?.length, greaterThan(1));
+      }
+    }
+  });
 
   testWidgets(
     'text preview uses the selected file ID, marks truncation and closes',

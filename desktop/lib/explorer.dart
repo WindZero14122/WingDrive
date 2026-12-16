@@ -74,6 +74,7 @@ extension Explorer on _DriveState {
             ? Icons.folder
             : switch (previewKind(e)) {
                 'image' => Icons.image_outlined,
+                'pdf' => Icons.picture_as_pdf_outlined,
                 'text' => Icons.article_outlined,
                 _ => Icons.insert_drive_file_outlined,
               },

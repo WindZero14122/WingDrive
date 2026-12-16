@@ -2,7 +2,11 @@ part of 'main.dart';
 
 String? previewKind(Map e) {
   if (e['Dir']) return null;
-  return switch ((e['Name'] as String).split('.').last.toLowerCase()) {
+  final ext = (e['Name'] as String).split('.').last.toLowerCase();
+  if (codeLanguages.containsKey(ext) || markdownExtensions.contains(ext))
+    return 'text';
+  return switch (ext) {
+    'pdf' => 'pdf',
     'jpg' || 'jpeg' || 'png' || 'gif' => 'image',
     'mp4' ||
     'mkv' ||
@@ -19,26 +23,7 @@ String? previewKind(Map e) {
     'flac' ||
     'ogg' ||
     'opus' => 'stream',
-    'txt' ||
-    'md' ||
-    'log' ||
-    'csv' ||
-    'json' ||
-    'xml' ||
-    'html' ||
-    'yaml' ||
-    'ini' ||
-    'dart' ||
-    'go' ||
-    'c' ||
-    'cpp' ||
-    'py' ||
-    'js' ||
-    'css' ||
-    'ts' ||
-    'java' ||
-    'rs' ||
-    'h' => 'text',
+    'txt' || 'log' || 'csv' => 'text',
     _ => null,
   };
 }
@@ -141,7 +126,10 @@ class _Viewer extends StatefulWidget {
 
 class _ViewerState extends State<_Viewer> {
   late int index = widget.initial;
-  Map get entry => widget.entries[index];
+  bool get isPdf => previewKind(widget.entries.first) == 'pdf';
+  Map get entry => widget.entries[isPdf ? 0 : index];
+  late int count = widget.entries.length;
+  PdfReader? pdf;
   final transform = TransformationController();
   int turns = 0;
   bool loading = false;
@@ -149,6 +137,7 @@ class _ViewerState extends State<_Viewer> {
   Uint8List? image;
   String? stream;
   bool truncated = false;
+  bool plain = false;
   @override
   void initState() {
     super.initState();
@@ -157,12 +146,13 @@ class _ViewerState extends State<_Viewer> {
 
   @override
   void dispose() {
+    pdf?.close();
     transform.dispose();
     super.dispose();
   }
 
   Future<void> load(int next) async {
-    if (loading || next < 0 || next >= widget.entries.length) return;
+    if (loading || next < 0 || next >= count) return;
     setState(() {
       index = next;
       loading = true;
@@ -174,9 +164,17 @@ class _ViewerState extends State<_Viewer> {
       transform.value = Matrix4.identity();
     });
     try {
-      final data = await widget.read(entry);
+      final data = pdf == null ? await widget.read(entry) : null;
       if (!mounted) return;
-      if (previewKind(entry) == 'stream') {
+      if (isPdf) {
+        if (pdf == null) {
+          pdf = PdfReader();
+          count = await pdf!.open(base64Decode(data));
+          if (!mounted) return;
+          if (index >= count) index = 0;
+        }
+        image = await pdf!.page(index);
+      } else if (previewKind(entry) == 'stream') {
         stream = data as String;
       } else if (data is Map) {
         text = data['text'];
@@ -185,7 +183,13 @@ class _ViewerState extends State<_Viewer> {
         image = base64Decode(data);
       }
     } catch (e) {
-      failure = e is String ? e : '无法预览此文件';
+      pdf?.close();
+      pdf = null;
+      failure = e is String
+          ? e
+          : isPdf
+          ? 'PDF 无法打开，请下载后查看'
+          : '无法预览此文件';
     }
     if (mounted) setState(() => loading = false);
   }
@@ -213,6 +217,8 @@ class _ViewerState extends State<_Viewer> {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final ext = (entry['Name'] as String).split('.').last.toLowerCase();
+    final markdown = markdownExtensions.contains(ext);
     return Dialog.fullscreen(
       child: CallbackShortcuts(
         bindings: {
@@ -235,8 +241,32 @@ class _ViewerState extends State<_Viewer> {
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                    if (widget.entries.length > 1)
-                      Text('${index + 1} / ${widget.entries.length}'),
+                    if (count > 1) Text('${index + 1} / $count'),
+                    if (text != null) ...[
+                      if (markdown ||
+                          codeLanguages.containsKey(ext) &&
+                              text!.length <= 65536)
+                        IconButton(
+                          tooltip: plain
+                              ? (markdown ? '排版预览' : '语法高亮')
+                              : '查看原文',
+                          icon: Icon(
+                            plain ? Icons.article_outlined : Icons.code,
+                          ),
+                          onPressed: () => setState(() => plain = !plain),
+                        ),
+                      IconButton(
+                        tooltip: truncated ? '复制预览部分' : '复制原文',
+                        icon: const Icon(Icons.copy_outlined),
+                        onPressed: () async {
+                          await Clipboard.setData(ClipboardData(text: text!));
+                          if (context.mounted)
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('已复制')),
+                            );
+                        },
+                      ),
+                    ],
                     IconButton(
                       tooltip: '另存为',
                       onPressed: loading
@@ -282,18 +312,10 @@ class _ViewerState extends State<_Viewer> {
                         children: [
                           if (truncated) const Text('仅显示前 256 KiB'),
                           Expanded(
-                            child: SelectionArea(
-                              child: ListView.builder(
-                                padding: const EdgeInsets.all(18),
-                                itemCount: 1,
-                                itemBuilder: (_, _) => Text(
-                                  text!,
-                                  style: const TextStyle(
-                                    fontFamily: 'Consolas',
-                                    height: 1.55,
-                                  ),
-                                ),
-                              ),
+                            child: DocumentView(
+                              source: text!,
+                              extension: ext,
+                              plain: plain,
                             ),
                           ),
                         ],
@@ -310,19 +332,19 @@ class _ViewerState extends State<_Viewer> {
                               child: Image.memory(
                                 image!,
                                 fit: BoxFit.contain,
-                                errorBuilder: (_, _, _) => const Text('图片解码失败'),
+                                errorBuilder: (_, _, _) => const Text('预览解码失败'),
                               ),
                             ),
                           ),
                         ),
                       ),
               ),
-              if (previewKind(entry) == 'image')
+              if (isPdf || previewKind(entry) == 'image')
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     IconButton(
-                      tooltip: '上一张',
+                      tooltip: isPdf ? '上一页' : '上一张',
                       onPressed: loading || index == 0
                           ? null
                           : () => load(index - 1),
@@ -352,8 +374,8 @@ class _ViewerState extends State<_Viewer> {
                       icon: const Icon(Icons.rotate_right),
                     ),
                     IconButton(
-                      tooltip: '下一张',
-                      onPressed: loading || index + 1 >= widget.entries.length
+                      tooltip: isPdf ? '下一页' : '下一张',
+                      onPressed: loading || index + 1 >= count
                           ? null
                           : () => load(index + 1),
                       icon: const Icon(Icons.chevron_right),

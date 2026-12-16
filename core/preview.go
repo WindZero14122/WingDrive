@@ -61,6 +61,12 @@ func (s *session) preview(ctx context.Context, d *drive.FS, r request) (any, err
 	if int64(len(data)) != e.Size() {
 		return nil, io.ErrUnexpectedEOF
 	}
+	if r.Op == "pdf" {
+		if !bytes.HasPrefix(data, []byte("%PDF-")) {
+			return nil, errPreview
+		}
+		return data, nil
+	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 40000000/cfg.Height {
 		return nil, errPreview
