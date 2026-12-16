@@ -5,7 +5,8 @@ import 'document.dart';
 import 'pdf.dart';
 import 'dart:convert';
 import 'dart:async';
-import 'dart:io' show FileSystemEntity, FileSystemEntityType;
+import 'dart:io'
+    show Directory, FileSystemEntity, FileSystemEntityType, FileSystemEvent;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,7 @@ part 'share.dart';
 part 'recycle.dart';
 part 'accounts.dart';
 part 'integration.dart';
+part 'backups.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -117,6 +119,10 @@ class Drive extends StatefulWidget {
 class _DriveState extends State<Drive> with WindowListener {
   bool closing = false;
   bool readingUpload = false;
+  List<Map> backups = [];
+  final watchers = <StreamSubscription<FileSystemEvent>>[];
+  final scanDue = <String, DateTime>{};
+  final scanStatus = <String, String>{};
   late String? requestedUpload = widget.uploadPath;
   @override
   void onWindowClose() {
@@ -160,6 +166,7 @@ class _DriveState extends State<Drive> with WindowListener {
 
   @override
   void dispose() {
+    stopWatching();
     if (widget.native) windowManager.removeListener(this);
     poll?.cancel();
     filesFocus.dispose();
@@ -213,6 +220,8 @@ class _DriveState extends State<Drive> with WindowListener {
   }
 
   Future<void> login({bool restore = false, bool reuse = false}) async {
+    stopWatching();
+    scanStatus.clear();
     poll?.cancel();
     jobs = [];
     samples.clear();
@@ -266,7 +275,17 @@ class _DriveState extends State<Drive> with WindowListener {
         setState(() => accounts = profiles.cast<Map>());
         await pollJobs(initial: true);
         if (!mounted || core != c) return;
+        if (widget.native) {
+          try {
+            final saved = await c.call('backups');
+            if (!mounted || core != c) return;
+            watchBackups(saved as List);
+          } catch (_) {
+            if (mounted) notice('自动备份未启动，请检查备份设置');
+          }
+        }
         poll = Timer.periodic(const Duration(milliseconds: 600), (_) {
+          checkBackups();
           pollJobs();
           checkUpload();
         });
@@ -592,6 +611,15 @@ class _DriveState extends State<Drive> with WindowListener {
                     },
                   ),
                   ...places(wide),
+                  ListTile(
+                    leading: const Icon(Icons.backup_outlined),
+                    title: const Text('自动备份'),
+                    enabled: !busy,
+                    onTap: () {
+                      if (!wide) Navigator.pop(context);
+                      run('正在读取备份规则', backupSettings);
+                    },
+                  ),
                   ListTile(
                     leading: const Icon(Icons.desktop_windows_outlined),
                     title: const Text('Windows 设置'),

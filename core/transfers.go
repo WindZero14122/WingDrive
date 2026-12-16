@@ -38,15 +38,18 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
-	observed, replace fs.FileInfo
-	KeepBoth          bool `json:",omitempty"`
-	sent              int64
+	BackupFolder, BackupIdentity string `json:",omitempty"`
+	BackupID                     string `json:",omitempty"`
+	observed, replace            fs.FileInfo
+	KeepBoth                     bool `json:",omitempty"`
+	sent                         int64
 	transferView
 	Checkpoint app.UploadCheckpoint
 	Modified   int64
 	cancel     context.CancelFunc
 }
 type transferQueue struct {
+	backups     []*backupRule
 	mkdir       sync.Mutex
 	limits      limits
 	up, down    pacer
@@ -80,7 +83,12 @@ func (q *transferQueue) load() error {
 		if json.Unmarshal(data, &saved) != nil || !saved.Limits.valid() {
 			return errQueue
 		}
-		q.items, q.limits = saved.Items, saved.Limits
+		q.items, q.limits, q.backups = saved.Items, saved.Limits, saved.Backups
+		for _, b := range q.backups {
+			if b == nil || !validToken(b.ID) || !filepath.IsAbs(b.Local) || b.Identity == "" || b.Files == nil {
+				return errQueue
+			}
+		}
 		q.up.set(q.limits.UpKiB)
 		q.down.set(q.limits.DownKiB)
 	} else if json.Unmarshal(data, &q.items) != nil {
@@ -107,8 +115,9 @@ func (q *transferQueue) load() error {
 }
 
 type queueSnapshot struct {
-	Items  []*transfer
-	Limits limits
+	Backups []*backupRule `json:",omitempty"`
+	Items   []*transfer
+	Limits  limits
 }
 
 func (q *transferQueue) save() error {
@@ -116,7 +125,7 @@ func (q *transferQueue) save() error {
 	if q.limits.Parallel == 0 {
 		q.limits.Parallel = 3
 	}
-	data, err := json.Marshal(queueSnapshot{q.items, q.limits})
+	data, err := json.Marshal(queueSnapshot{Items: q.items, Limits: q.limits, Backups: q.backups})
 	if err != nil || len(data) > 900<<10 {
 		return errQueue
 	}
@@ -166,6 +175,20 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 		s.queue = q
 	}
 	q := s.queue
+	switch r.Op {
+	case "backups", "addBackup", "pauseBackup", "resumeBackup", "removeBackup":
+		return q.configureBackup(r)
+	case "scanBackup":
+		data, err := s.client.MarshalSession()
+		if err != nil {
+			return nil, err
+		}
+		q.mu.Lock()
+		clear(q.credentials)
+		q.credentials = data
+		q.mu.Unlock()
+		return q.scanBackup(parent, r.ID)
+	}
 	if r.Op == "enqueue" {
 		q.mu.Lock()
 		capacity := maxJobs - len(q.items)
@@ -212,6 +235,9 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 	return views, nil
 }
 func (q *transferQueue) enqueue(specs []transferSpec) error {
+	return q.enqueueFor(specs, "")
+}
+func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 	if len(specs) == 0 || len(specs)+len(q.items) > maxJobs {
 		return errFull
 	}
@@ -221,7 +247,10 @@ func (q *transferQueue) enqueue(specs []transferSpec) error {
 			return fs.ErrInvalid
 		}
 		spec.Local = filepath.Clean(spec.Local)
-		t := &transfer{transferView: transferView{transferSpec: spec, State: "queued"}}
+		t := &transfer{BackupID: backup, transferView: transferView{transferSpec: spec, State: "queued"}}
+		if b := q.rule(backup); b != nil {
+			t.BackupFolder, t.BackupIdentity = b.Local, b.Identity
+		}
 		if t.Upload {
 			info, err := os.Lstat(t.Local)
 			if err != nil {
@@ -407,6 +436,11 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	if t.Family != "" {
 		d, err = c.Family(ctx, t.Family)
 	}
+	if err == nil && t.BackupID != "" {
+		if identity, e := backupIdentity(t.BackupFolder); e != nil || identity != t.BackupIdentity {
+			err = errBackupRoot
+		}
+	}
 	if err == nil {
 		err = q.prepareFolder(ctx, d, t)
 	}
@@ -429,6 +463,7 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	switch {
 	case err == nil:
 		t.State = "done"
+		q.markBackup(t)
 		t.Done = t.Size
 		t.Checkpoint = app.UploadCheckpoint{}
 	case t.State == "pausing":
@@ -445,6 +480,8 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 }
 func transferMessage(err error) string {
 	switch {
+	case errors.Is(err, errBackupRoot):
+		return "备份源目录已变化，未上传"
 	case errors.Is(err, errUnsafeTree):
 		return "目录包含链接或不安全的名称，已停止传输"
 	case errors.Is(err, fs.ErrExist):

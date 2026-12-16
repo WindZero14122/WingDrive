@@ -497,8 +497,12 @@ extension Explorer on _DriveState {
   }
 
   Future<(String, String)?> destination(String op, List<Map> items) {
-    final upload = op == 'upload';
-    final action = upload ? '上传到' : commands[op]!.$1;
+    final upload = op == 'upload' || op == 'backup';
+    final action = op == 'backup'
+        ? '备份到'
+        : upload
+        ? '上传到'
+        : commands[op]!.$1;
     var id = family, dir = path;
     Future<dynamic> read() => core!.call('list', family: id, path: dir);
     var pending = read();
@@ -535,7 +539,7 @@ extension Explorer on _DriveState {
                 ),
                 title: Text(
                   upload
-                      ? '上传 · ${accountName(accounts.first)}'
+                      ? '${op == "backup" ? "备份" : "上传"} · ${accountName(accounts.first)}'
                       : '$action · ${items.length} 项',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,

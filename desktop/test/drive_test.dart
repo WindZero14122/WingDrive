@@ -9,6 +9,7 @@ import 'package:wingdrive/document.dart';
 import 'package:wingdrive/main.dart';
 
 class Fake extends Core {
+  List<Map> rules = [];
   bool multiple = false, second = false;
   final scan = Completer<bool>();
   @override
@@ -35,6 +36,28 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'backups') return rules;
+    if (op == 'addBackup') {
+      rules = [
+        {
+          'ID': 'test',
+          'Local': local,
+          'Path': path,
+          'Family': family,
+          'Paused': false,
+        },
+      ];
+      return rules;
+    }
+    if (op == 'scanBackup') return 0;
+    if (op == 'pauseBackup') {
+      rules.single['Paused'] = true;
+      return rules;
+    }
+    if (op == 'removeBackup') {
+      rules = [];
+      return rules;
+    }
     if (op == 'accountAlias') {
       mutation = options;
       return [
@@ -181,6 +204,47 @@ class Fake extends Core {
 }
 
 void main() {
+  testWidgets('folder backup needs consent and stops scanning when paused', (
+    t,
+  ) async {
+    final fake = Fake();
+    t.view.physicalSize = const Size(1100, 950);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Drive(
+          createCore: () => fake,
+          pickDirectory: ({String? confirmButtonText}) async => r'D:\资料',
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    Future<void> press(Finder item) async {
+      await t.tap(item);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
+      await t.pump();
+    }
+
+    await press(find.text('自动备份'));
+    await press(find.text('添加文件夹'));
+    await press(find.text('备份到此处'));
+    expect(fake.rules, isEmpty);
+    expect(find.textContaining('个人云:/资料'), findsOneWidget);
+    await press(find.text('启用备份'));
+    await t.pump(const Duration(seconds: 1));
+    expect(fake.ops.where((op) => op == 'scanBackup'), hasLength(1));
+    await press(find.text('自动备份'));
+    await press(find.byTooltip('暂停备份'));
+    expect(fake.rules.single['Paused'], true);
+    await t.pump(const Duration(minutes: 6));
+    expect(fake.ops.where((op) => op == 'scanBackup'), hasLength(1));
+    await press(find.text('自动备份'));
+    await press(find.byTooltip('移除规则'));
+    await press(find.text('移除'));
+    expect(fake.rules, isEmpty);
+  });
   test('Explorer rejects relative, network and deceptive paths', () {
     expect(validUploadPath(r'D:\资料\a b.pdf'), isTrue);
     for (final path in [

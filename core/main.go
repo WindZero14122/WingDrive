@@ -128,6 +128,10 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 				message = "分享超过 500 项，请分批转存"
 			case errors.Is(err, app.ErrShare):
 				message = "无法读取分享，请检查链接、访问码或重新授权"
+			case errors.Is(err, errBackupRoot):
+				message = "备份目录已变化、不可用或包含客户端数据，请重新选择本地文件夹"
+			case errors.Is(err, errBackupRule):
+				message = "备份规则无效或重复，每个账号最多 8 个文件夹"
 			case errors.Is(err, errFull):
 				message = "传输记录最多 500 项，请清除已完成记录或分批添加"
 			case errors.Is(err, errUnsafeTree):
@@ -301,7 +305,8 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 			return nil, err
 		}
 		return nil, openLocal(name, reveal)
-	case "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits", "keepBoth", "skip", "replace":
+	case "backups", "addBackup", "scanBackup", "pauseBackup", "resumeBackup", "removeBackup",
+		"jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits", "keepBoth", "skip", "replace":
 		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {
