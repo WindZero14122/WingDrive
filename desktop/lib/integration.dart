@@ -16,6 +16,89 @@ bool validUploadPath(String path) =>
         );
 
 extension WindowsIntegration on _DriveState {
+  Future<void> disconnectDrive() async {
+    await core!.call('unmount');
+    if (!mounted) return;
+    update(() => disk = null);
+    if (widget.native) await windowManager.setPreventClose(jobs.any(activeJob));
+  }
+
+  Future<void> diskSettings() async {
+    final current = disk;
+    final letters = current == null
+        ? (await core!.call('letters') as List).cast<String>()
+        : <String>[current['Letter']];
+    if (!mounted) return;
+    if (letters.isEmpty) throw '没有可用的盘符';
+    var letter = letters.first;
+    final String space = current?['Family'] ?? family,
+        folder = current?['Path'] ?? path;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: Text(current == null ? '挂载当前文件夹' : '只读磁盘 $letter:'),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(accountName(accounts.first)),
+              SelectableText(
+                '${spaces[space] ?? '家庭云'}:/${folder == '.' ? '' : folder}',
+              ),
+              const SizedBox(height: 16),
+              if (current == null)
+                DropdownButtonFormField<String>(
+                  initialValue: letter,
+                  decoration: const InputDecoration(labelText: '盘符'),
+                  items: [
+                    for (final l in letters)
+                      DropdownMenuItem(value: l, child: Text('$l:')),
+                  ],
+                  onChanged: (v) => letter = v!,
+                ),
+              const SizedBox(height: 12),
+              Text(
+                current == null
+                    ? '当前目录将作为只读网络驱动器显示在资源管理器中。本机程序可读取其中的文件，退出客户端时自动断开。'
+                    : '断开前请关闭正在使用此盘的文件。切换账号前需要先断开。',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(current == null ? '只读挂载' : '断开磁盘'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    if (current != null) {
+      await disconnectDrive();
+      return;
+    }
+    final mapped =
+        await core!.call(
+              'mount',
+              family: space,
+              path: folder,
+              options: {'ID': letter},
+            )
+            as Map;
+    if (!mounted) return;
+    update(() => disk = mapped);
+    if (widget.native) await windowManager.setPreventClose(true);
+    if (mounted) notice('已挂载到 $letter:');
+  }
+
   Future<void> checkUpload() async {
     bool ready() =>
         mounted &&

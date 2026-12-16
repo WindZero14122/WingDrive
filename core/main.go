@@ -41,6 +41,7 @@ type item struct {
 	Modified string
 }
 type session struct {
+	disk         *mountedDisk
 	bin          *app.RecyclePage
 	pendingShare *app.SharePreview
 	queue        *transferQueue
@@ -55,6 +56,7 @@ func main() {
 	out := json.NewEncoder(os.Stdout)
 	s := session{store: defaultVault(), emit: func(v any) { _ = out.Encode(v) }}
 	serve(os.Stdin, s.run, s.emit)
+	s.disk.close()
 }
 
 // Read ahead so closing the desktop pipe cancels an in-flight QR poll or transfer.
@@ -111,6 +113,10 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, errMount):
+				message = "映射失败，请检查盘符、Windows WebClient 服务或已打开的文件"
+			case errors.Is(err, errMounted):
+				message = "请先断开已挂载的云盘"
 			case errors.Is(err, errStale):
 				message = "其他窗口已更改账号，请重新启动客户端"
 			case errors.Is(err, errIdentity):
@@ -176,6 +182,9 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 }
 
 func (s *session) run(parent context.Context, r request) (any, error) {
+	if s.disk != nil && (r.Op == "logout" || r.Op == "switchAccount" || r.Op == "addAccount" || r.Op == "restore" || r.Op == "login") {
+		return nil, errMounted
+	}
 	if r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" {
 		s.bin = nil
 	}
@@ -255,6 +264,19 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		return nil, fs.ErrPermission
 	}
 	switch r.Op {
+	case "letters":
+		return freeLetters(), nil
+	case "mount":
+		return s.mount(ctx, r)
+	case "unmount":
+		if s.disk != nil {
+			if err := disconnectDisk(s.disk.Letter, s.disk.remote, false); err != nil {
+				return nil, err
+			}
+			s.disk.server.Close()
+			s.disk = nil
+		}
+		return true, nil
 	case "accounts":
 		return s.store.accounts(s.client)
 	case "accountAlias":

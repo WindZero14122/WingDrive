@@ -83,7 +83,20 @@ class Core {
 
   void close() {
     _closed = true;
-    _process?.kill();
+    // EOF lets the helper disconnect its temporary Windows drive mapping.
+    final process = _process;
+    if (process != null) {
+      unawaited(process.stdin.close().catchError((_) {}));
+      unawaited(
+        process.exitCode.timeout(
+          const Duration(seconds: 8),
+          onTimeout: () {
+            process.kill();
+            return -1;
+          },
+        ),
+      );
+    }
     _pending?.completeError('连接已关闭，请重新登录');
     _pending = null;
   }

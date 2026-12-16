@@ -36,6 +36,11 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'letters') return ['Z', 'Y'];
+    if (op == 'mount') {
+      mutation = {'Family': family, 'Path': path, 'Letter': options['ID']};
+      return mutation;
+    }
     if (op == 'backups') return rules;
     if (op == 'addBackup') {
       mutation = options;
@@ -216,7 +221,48 @@ class Fake extends Core {
   }
 }
 
+Future<void> openFileByName(WidgetTester t, String name) async {
+  await t.tap(find.text(name));
+  await t.pump(const Duration(milliseconds: 60));
+  await t.tap(find.text(name));
+  await t.pumpAndSettle();
+}
+
 void main() {
+  testWidgets(
+    'drive mapping needs consent, retains selected folder and disconnects',
+    (t) async {
+      final fake = Fake();
+      t.view.physicalSize = const Size(1100, 950);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+      await t.pumpAndSettle();
+      await openFileByName(t, '工作资料');
+      Future<void> press(String label) async {
+        await t.tap(find.text(label).first);
+        await t.pump();
+        await t.pump(const Duration(milliseconds: 400));
+        await t.pump();
+      }
+
+      await press('虚拟磁盘');
+      expect(find.text('个人云:/工作资料'), findsOneWidget);
+      await press('取消');
+      expect(fake.ops, isNot(contains('mount')));
+      await press('虚拟磁盘');
+      await press('Z:');
+      await t.tap(find.text('Y:').last);
+      await t.pump(const Duration(milliseconds: 400));
+      await t.pump(const Duration(milliseconds: 400));
+      await press('只读挂载');
+      expect(fake.mutation, {'Family': '', 'Path': '工作资料', 'Letter': 'Y'});
+      await press('只读磁盘 Y:');
+      await press('断开磁盘');
+      expect(fake.ops, contains('unmount'));
+      expect(find.text('虚拟磁盘'), findsOneWidget);
+    },
+  );
   testWidgets('folder backup needs consent and stops scanning when paused', (
     t,
   ) async {
@@ -540,13 +586,6 @@ void main() {
       expect(find.text('notes.txt'), findsOneWidget);
     },
   );
-  Future<void> openFileByName(WidgetTester t, String name) async {
-    await t.tap(find.text(name));
-    await t.pump(const Duration(milliseconds: 60));
-    await t.tap(find.text(name));
-    await t.pumpAndSettle();
-  }
-
   testWidgets('Markdown renders safely and can switch back to source', (
     t,
   ) async {

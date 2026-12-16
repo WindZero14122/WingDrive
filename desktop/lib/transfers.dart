@@ -175,6 +175,7 @@ extension Transfers on _DriveState {
           if (mounted) applyJobs(await core!.call('jobs'));
         }
       }
+      if (mounted && disk != null) await disconnectDrive();
       if (mounted) {
         await windowManager.setPreventClose(false);
         await windowManager.close();
@@ -252,7 +253,9 @@ extension Transfers on _DriveState {
   void applyJobs(List result, {bool initial = false}) {
     final updated = result.cast<Map>();
     if (widget.native && jobs.any(activeJob) != updated.any(activeJob)) {
-      unawaited(windowManager.setPreventClose(updated.any(activeJob)));
+      unawaited(
+        windowManager.setPreventClose(disk != null || updated.any(activeJob)),
+      );
     }
     final now = samplingClock.elapsedMilliseconds;
     final running = {

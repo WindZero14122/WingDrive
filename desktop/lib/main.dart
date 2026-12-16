@@ -119,6 +119,7 @@ class Drive extends StatefulWidget {
 class _DriveState extends State<Drive> with WindowListener {
   bool closing = false;
   bool readingUpload = false;
+  Map? disk;
   List<Map> backups = [];
   final watchers = <StreamSubscription<FileSystemEvent>>[];
   final scanDue = <String, DateTime>{};
@@ -126,7 +127,7 @@ class _DriveState extends State<Drive> with WindowListener {
   late String? requestedUpload = widget.uploadPath;
   @override
   void onWindowClose() {
-    if (jobs.any(activeJob)) unawaited(handleClose());
+    if (jobs.any(activeJob) || disk != null) unawaited(handleClose());
   }
 
   Core? core;
@@ -611,6 +612,17 @@ class _DriveState extends State<Drive> with WindowListener {
                     },
                   ),
                   ...places(wide),
+                  ListTile(
+                    leading: const Icon(Icons.storage_outlined),
+                    title: Text(
+                      disk == null ? '虚拟磁盘' : "只读磁盘 ${disk!['Letter']}:",
+                    ),
+                    enabled: !busy,
+                    onTap: () {
+                      if (!wide) Navigator.pop(context);
+                      run('正在管理虚拟磁盘', diskSettings);
+                    },
+                  ),
                   ListTile(
                     leading: const Icon(Icons.backup_outlined),
                     title: const Text('备份与同步'),
