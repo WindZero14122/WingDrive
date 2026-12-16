@@ -1,6 +1,6 @@
-# WingDrive 0.5.3 (Windows x64 开发预览)
+# WingDrive 0.5.4 (Windows x64 开发预览)
 
-天翼云盘第三方客户端。安装版运行 `dist/WingDrive-0.5.3-windows-x64-setup.exe`，仅安装给当前用户；便携版解压 `dist/WingDrive-windows-x64.zip` 后运行 `WingDrive.exe`，保留同目录的 `wing-core.exe`、DLL 和 data。更新前请退出客户端，安装版与便携版使用独立程序目录，共用当前 Windows 用户的本地数据。两种包均未签名。
+天翼云盘第三方客户端。安装版运行 `dist/WingDrive-0.5.4-windows-x64-setup.exe`，仅安装给当前用户；便携版解压 `dist/WingDrive-windows-x64.zip` 后运行 `WingDrive.exe`，保留同目录的 `wing-core.exe`、DLL 和 data。更新前请退出客户端，安装版与便携版使用独立程序目录，共用当前 Windows 用户的本地数据。更新清单签名不等于 Windows Authenticode 代码签名，程序仍未做代码签名。
 
 首次扫码后，Windows 当前用户的 DPAPI 加密会话保存在 `%LOCALAPPDATA%\WingDrive\session.v1.dpapi`，不保存密码。关窗后重启自动恢复；卸载保留本地数据。若要清除账号，请在卸载前分别退出登录。网络失败可刷新，服务端登录失效时请退出并重新扫码。
 
@@ -8,6 +8,7 @@
 
 ## 当前功能
 
+- 0.5.4 起，在“Windows 设置 → 检查更新”选择包含 `wingdrive-update.json` 和对应包的目录。只接受同一发布密钥签名的更高版本，选择安装版或便携版，再选择另一个文件夹保存。核对大小和 SHA-256 后才写入最终文件，不覆盖同名文件、不自动运行。当前没有公开在线源，旧版本首次升级需手动完成。
 - 在个人云或家庭云打开目标目录，通过侧栏“虚拟磁盘”选择空闲盘符，将当前目录临时映射为只读 Windows 网络驱动器。一次一个目录，不自动重连。退出前请关闭占用文件，切换账号前先断开。仅用于可信本机，其他本机程序也能读取挂载内容。
 - 依赖 Windows WebClient，受系统 WebDAV 缓存、文件大小和超时限制；大文件建议用传输中心。仅监听 `127.0.0.1`，每次随机端口和路径，不改服务配置。异常结束后若残留不可用盘符，请在资源管理器中断开对应网络驱动器。
 - “备份与同步”支持每个账号最多 8 条本地文件夹规则。选定目标后，以本地文件夹名创建或合并云端子目录。当前账号登录后补扫，运行期间监听文件变化，每 5 分钟补扫一次。关闭客户端后停止，暂停或移除规则不会取消已经入队的任务。
@@ -40,10 +41,14 @@
 1. 文件管理：补充账户资料和完整设置。
 2. 传输：队列存储扩展与 SQLite 迁移评估。
 3. 实际核验个人云分享与回收站，确认家庭云接口支持范围。
-4. Windows 集成：更新、安装与卸载实机验收。
+4. Windows 集成：正式发布源、安装与卸载实机验收。
 5. Android 另行适配共享核心和 Flutter 界面、后台传输、相册备份和系统分享。
 
 ## Windows 构建
+
+构建带更新功能的双包时，在带 `-InnoCompiler` 的命令后追加 `-SignUpdate`。仅首次创建新的发布渠道时再加 `-InitUpdateKey`。妥善保管 `.work/signing/wingdrive-update.dpapi`，不要清理、提交或分发；它由当前 Windows 用户 DPAPI 保护，复制到另一台电脑不能直接解密。丢失密钥后旧客户端无法信任新密钥，需要手动升级。无 `-SignUpdate` 的开发构建禁用检查更新，勿分发旧清单。
+
+可选 `-UpdateURL` 指定以 `/` 结尾、不重定向的 HTTPS 目录，放入同次构建的安装包、便携包和签名清单。仅手动点击在线检查时访问。清单使用 RSA-3072 / SHA-256 签名，公钥编入核心，单包上限 256 MiB。
 
 可用 PowerShell 7 和 Inno Setup 6 编译安装版。在下方构建命令追加 `-InnoCompiler 'D:\Inno Setup\ISCC.exe'`，或保留 Release 目录和对应 ZIP，运行 `./installer/build.ps1 -Compiler 'D:\Inno Setup\ISCC.exe'`。打包前逐文件核对 SHA-256，完成后核对安装程序版本。脚本不会运行安装程序。
 

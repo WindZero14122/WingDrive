@@ -1,4 +1,4 @@
-param([string]$VcVars, [string]$InnoCompiler)
+param([string]$VcVars, [string]$InnoCompiler, [switch]$SignUpdate, [switch]$InitUpdateKey, [string]$UpdateURL)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if(Test-Path .work/go/bin/go.exe){
@@ -9,7 +9,21 @@ if(Test-Path .work/flutter/bin/flutter.bat){
     $env:Path="$PWD\.work\flutter\bin;$env:Path"
     $env:PUB_CACHE="$PWD\.work\pub"
 }
-go -C core build -trimpath -o ../desktop/windows/wing-core.exe .
+$version = (Select-String -LiteralPath desktop/pubspec.yaml -Pattern '^version: (\d+\.\d+\.\d+\+\d+)\s*$').Matches.Groups[1].Value
+if (!$version) {throw 'Missing version'}
+$flags = "-X main.buildVersion=$version"
+if (($UpdateURL -or $InitUpdateKey) -and !$SignUpdate) {throw 'Missing -SignUpdate'}
+if ($SignUpdate) {
+    if (!$InnoCompiler) {throw 'Signed updates require both packages'}
+    if ($UpdateURL) {
+        if ($UpdateURL -cnotmatch '^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9._-]+)*/$') {throw 'Expected HTTPS directory ending in /'}
+        $flags += " -X main.updateURL=$UpdateURL"
+    }
+    . "$PSScriptRoot/installer/update.ps1"
+    $publicKey = Get-UpdateKey -Initialize:$InitUpdateKey
+    $flags += " -X main.updateKey=$publicKey"
+}
+go -C core build -trimpath -ldflags $flags -o ../desktop/windows/wing-core.exe .
 if($LASTEXITCODE){throw 'Go build failed'}
 Push-Location desktop
 try {
@@ -34,4 +48,5 @@ try {
 }finally{Pop-Location}
 if ($InnoCompiler) {
     & "$PSScriptRoot/installer/build.ps1" -Compiler $InnoCompiler
+    if ($SignUpdate) { Write-UpdateManifest $version $publicKey }
 }

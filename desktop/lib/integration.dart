@@ -148,6 +148,7 @@ extension WindowsIntegration on _DriveState {
   }
 
   Future<void> windowsSettings() async {
+    final info = await core!.call('updateInfo') as Map;
     const labels = {'menu': '资源管理器右键上传', 'startup': '登录 Windows 时启动'};
     final states = {
       for (final key in labels.keys) key: await _system.invokeMethod<int>(key),
@@ -188,6 +189,23 @@ extension WindowsIntegration on _DriveState {
                           },
                   ),
                 const Text('仅对当前 Windows 用户生效。移动或删除程序前，请先关闭这两项。'),
+                const Divider(),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.system_update_alt),
+                  title: const Text('检查更新'),
+                  subtitle: Text('WingDrive ${info['Version']}'),
+                  enabled: saving == null && info['Enabled'] == true,
+                  onTap: () => showDialog<void>(
+                    context: ctx,
+                    barrierDismissible: false,
+                    builder: (_) => UpdateDialog(
+                      core: core!,
+                      info: info,
+                      pick: widget.pickDirectory,
+                    ),
+                  ),
+                ),
               ],
             ),
           ),

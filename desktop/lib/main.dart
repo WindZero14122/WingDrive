@@ -20,6 +20,7 @@ part 'share.dart';
 part 'recycle.dart';
 part 'accounts.dart';
 part 'integration.dart';
+part 'updates.dart';
 part 'backups.dart';
 
 Future<void> main(List<String> args) async {

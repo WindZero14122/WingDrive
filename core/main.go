@@ -41,6 +41,7 @@ type item struct {
 	Modified string
 }
 type session struct {
+	update       *updatePlan
 	disk         *mountedDisk
 	bin          *app.RecyclePage
 	pendingShare *app.SharePreview
@@ -91,7 +92,7 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 			}
 			parent := ctx
 			var header struct{ Op string }
-			if json.Unmarshal(lines.Bytes(), &header) == nil && (header.Op == "authorizePortal" || header.Op == "addAccount") {
+			if json.Unmarshal(lines.Bytes(), &header) == nil && (header.Op == "authorizePortal" || header.Op == "addAccount" || header.Op == "saveUpdate" || header.Op == "checkUpdate") {
 				auth, cancelAuth := context.WithCancel(ctx)
 				parent, stop = auth, cancelAuth
 			}
@@ -113,6 +114,15 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, errManifest):
+				message = "更新清单或签名无效，请核对发布来源"
+			case errors.Is(err, errPackage):
+				message = "更新包校验失败，未保存文件"
+			case r.Op == "checkUpdate" || r.Op == "saveUpdate":
+				message = "无法读取或保存更新，请检查来源、网络和目标文件夹"
+				if errors.Is(err, fs.ErrExist) {
+					message = "已有同名文件，请选择其他文件夹"
+				}
 			case errors.Is(err, errMount):
 				message = "映射失败，请检查盘符、Windows WebClient 服务或已打开的文件"
 			case errors.Is(err, errMounted):
@@ -192,6 +202,9 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		s.pendingShare = nil
 	}
 	timeout := 45 * time.Second
+	if r.Op == "saveUpdate" {
+		timeout = 10 * time.Minute
+	}
 	if r.Op == "login" {
 		if s.client != nil || s.queue != nil {
 			return nil, fs.ErrPermission
@@ -206,6 +219,23 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	switch r.Op {
+	case "updateInfo":
+		return map[string]any{"Version": buildVersion, "Enabled": updateKey != "", "Online": updateURL != ""}, nil
+	case "checkUpdate":
+		s.update = nil
+		plan, err := checkUpdate(ctx, r.Local, updateURL, updateKey, buildVersion, nil)
+		if err != nil {
+			return nil, err
+		}
+		if plan.Newer {
+			s.update = plan
+		}
+		return plan, nil
+	case "saveUpdate":
+		if s.update == nil {
+			return nil, errManifest
+		}
+		return s.update.save(ctx, r.ID, r.Local)
 	case "restore":
 		if s.queue != nil {
 			return nil, fs.ErrPermission
