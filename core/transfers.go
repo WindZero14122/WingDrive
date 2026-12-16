@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"github.com/gowsp/cloud189/pkg/app"
 	"github.com/gowsp/cloud189/pkg/drive"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 var errQueue = errors.New("queue storage unavailable")
@@ -51,6 +51,8 @@ type transfer struct {
 	cancel     context.CancelFunc
 }
 type transferQueue struct {
+	store       *queueStore
+	legacyData  []byte
 	backups     []*backupRule
 	mkdir       sync.Mutex
 	limits      limits
@@ -67,35 +69,18 @@ type transferQueue struct {
 func validToken(s string) bool   { _, err := hex.DecodeString(s); return len(s) == 32 && err == nil }
 func (t *transfer) part() string { return filepath.Join(filepath.Dir(t.Local), ".wing-"+t.Key+".part") }
 func (q *transferQueue) load() error {
-	q.limits = limits{Parallel: 3}
-	raw, err := os.ReadFile(q.file)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	saved, legacy, err := q.readSnapshot()
+	if err != nil || !saved.Limits.valid() || len(saved.Items) > maxJobs || len(saved.Backups) > 8 {
 		return errQueue
 	}
-	data, err := cryptSession(raw, false)
-	if err != nil {
-		return errQueue
-	}
-	defer clear(data)
-	if len(data) > 0 && data[0] == '{' {
-		var saved queueSnapshot
-		if json.Unmarshal(data, &saved) != nil || !saved.Limits.valid() {
+	q.items, q.limits, q.backups = saved.Items, saved.Limits, saved.Backups
+	for _, b := range q.backups {
+		if b == nil || !validToken(b.ID) || !filepath.IsAbs(b.Local) || b.Identity == "" || b.Files == nil {
 			return errQueue
 		}
-		q.items, q.limits, q.backups = saved.Items, saved.Limits, saved.Backups
-		for _, b := range q.backups {
-			if b == nil || !validToken(b.ID) || !filepath.IsAbs(b.Local) || b.Identity == "" || b.Files == nil {
-				return errQueue
-			}
-		}
-		q.up.set(q.limits.UpKiB)
-		q.down.set(q.limits.DownKiB)
-	} else if json.Unmarshal(data, &q.items) != nil {
-		return errQueue
 	}
+	q.up.set(q.limits.UpKiB)
+	q.down.set(q.limits.DownKiB)
 	for _, t := range q.items {
 		if t == nil || !validToken(t.Key) || !filepath.IsAbs(t.Local) {
 			return errQueue
@@ -113,12 +98,15 @@ func (q *transferQueue) load() error {
 			}
 		}
 	}
+	if legacy {
+		return q.save()
+	}
 	return nil
 }
 
 type queueSnapshot struct {
 	Backups []*backupRule `json:",omitempty"`
-	Items   []*transfer
+	Items   []*transfer   `json:",omitempty"`
 	Limits  limits
 }
 
@@ -127,13 +115,7 @@ func (q *transferQueue) save() error {
 	if q.limits.Parallel == 0 {
 		q.limits.Parallel = 3
 	}
-	data, err := json.Marshal(queueSnapshot{Items: q.items, Limits: q.limits, Backups: q.backups})
-	if err != nil || len(data) > 900<<10 {
-		return errQueue
-	}
-	defer clear(data)
-	encrypted, err := cryptSession(data, true)
-	if err != nil || writeAtomic(q.file, encrypted) != nil {
+	if q.writeSnapshot(queueSnapshot{Items: q.items, Limits: q.limits, Backups: q.backups}) != nil {
 		return errQueue
 	}
 	q.dirty = false
@@ -255,11 +237,43 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 func (q *transferQueue) enqueue(specs []transferSpec) error {
 	return q.enqueueFor(specs, "")
 }
+
+// Canonicalize the same Unicode equivalence classes as strings.EqualFold.
+func foldTarget(name string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, name)
+}
+
+type queueTarget struct {
+	upload            bool
+	family, dir, name string
+}
+
+func (t *transfer) destination() queueTarget {
+	if t.Upload {
+		return queueTarget{true, t.Family, t.Path, foldTarget(t.targetName())}
+	}
+	return queueTarget{name: foldTarget(t.Local)}
+}
+
 func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 	if len(specs) == 0 || len(specs)+len(q.items) > maxJobs {
 		return errFull
 	}
 	next := slices.Clone(q.items)
+	reserved := make(map[queueTarget]bool, len(next)+len(specs))
+	for _, old := range next {
+		if !old.finished() {
+			reserved[old.destination()] = true
+		}
+	}
 	for _, spec := range specs {
 		if !fs.ValidPath(spec.Path) || strings.ContainsAny(spec.Path, "\\\x00") || !filepath.IsAbs(spec.Local) || spec.Size < 0 {
 			return fs.ErrInvalid
@@ -286,14 +300,11 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 		} else if t.ID == "" || t.Path == "." {
 			return fs.ErrInvalid
 		}
-		for _, old := range next {
-			if old.finished() || old.Upload != t.Upload {
-				continue
-			}
-			if !t.Upload && strings.EqualFold(old.Local, t.Local) || t.Upload && old.Family == t.Family && old.Path == t.Path && strings.EqualFold(old.targetName(), t.targetName()) {
-				return errDuplicate
-			}
+		target := t.destination()
+		if reserved[target] {
+			return errDuplicate
 		}
+		reserved[target] = true
 		var token [16]byte
 		rand.Read(token[:])
 		t.Key = hex.EncodeToString(token[:])

@@ -150,7 +150,7 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 			case errors.Is(err, errBackupRule):
 				message = "规则无效、重复或与双向同步目录重叠，每个账号最多 8 个文件夹"
 			case errors.Is(err, errFull):
-				message = "传输记录最多 500 项，请清除已完成记录或分批添加"
+				message = "传输记录最多 5000 项，请清除已完成记录或分批添加"
 			case errors.Is(err, errUnsafeTree):
 				message = "目录包含链接、重名或 Windows 不支持的名称，未添加本批任务"
 			case errors.Is(err, errQueue):

@@ -12,7 +12,7 @@ import (
 	"github.com/gowsp/cloud189/pkg/drive"
 )
 
-const maxJobs = 500
+const maxJobs = 5000
 
 var errFull = errors.New("queue full")
 var errUnsafeTree = errors.New("unsafe directory entry")

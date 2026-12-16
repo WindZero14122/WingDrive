@@ -15,6 +15,16 @@ import (
 	"time"
 )
 
+func TestFoldTarget(t *testing.T) {
+	for _, a := range []string{"K", "k", "K", "Σ", "σ", "ς", "I", "ı", "资料", "资料A", "资料a"} {
+		for _, b := range []string{"K", "K", "σ", "ς", "ı", "资料", "资料a"} {
+			if (foldTarget(a) == foldTarget(b)) != strings.EqualFold(a, b) {
+				t.Fatal(a, b)
+			}
+		}
+	}
+}
+
 func TestSharedLimit(t *testing.T) {
 	var p pacer
 	p.set(10)
