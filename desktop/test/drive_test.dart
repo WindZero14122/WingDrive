@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,13 @@ import 'package:wingdrive/document.dart';
 import 'package:wingdrive/main.dart';
 
 class Fake extends Core {
+  bool multiple = false, second = false;
+  final scan = Completer<bool>();
+  @override
+  void cancelScan() {
+    scan.completeError('取消');
+  }
+
   String noteName = 'notes.txt', noteText = '预览文字';
   bool gallery = false;
   final ops = <String>[];
@@ -26,6 +34,40 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'accountAlias') {
+      mutation = options;
+      return [
+        {
+          'ID': 'a',
+          'Current': true,
+          'Alias': options['target'],
+          'Label': '130****0001',
+        },
+      ];
+    }
+    if (op == 'accounts')
+      return [
+        {
+          'Current': true,
+          'ID': second ? 'b' : 'a',
+          'Label': second ? '130****0002' : '130****0001',
+        },
+        if (multiple)
+          {
+            'Current': false,
+            'ID': second ? 'a' : 'b',
+            'Label': second ? '130****0001' : '130****0002',
+          },
+      ];
+    if (op == 'switchAccount') {
+      mutation = options;
+      second = true;
+      noteName = 'new.txt';
+      pins = [];
+      tasks.clear();
+      return true;
+    }
+    if (op == 'addAccount') return scan.future;
     if (op == 'portalStatus') return true;
     if (op == 'recycle')
       return {
@@ -672,15 +714,83 @@ void main() {
       ],
     });
   });
+  testWidgets(
+    'switch reloads root without retaining previous search and folders',
+    (t) async {
+      final fake = Fake()..multiple = true;
+      await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+      await t.pumpAndSettle();
+      await openFileByName(t, '工作资料');
+      await t.enterText(find.byType(TextField), 'inside');
+      await t.pumpAndSettle();
+      await t.tap(find.text('切换账号'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('130****0002'));
+      await t.pumpAndSettle();
+      expect(fake.mutation, {'ID': 'b'});
+      expect(find.text('new.txt'), findsOneWidget);
+      expect(find.text('130****0001'), findsNothing);
+      expect(
+        t.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(fake.ops.where((op) => op == 'restore'), hasLength(1));
+      expect(fake.ops, isNot(contains('logout')));
+      await t.tap(find.text('退出登录'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
+      expect(find.textContaining('退出后切换至 130****0001'), findsOneWidget);
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+    },
+  );
+  testWidgets('cancel account scan leaves desktop signed in', (t) async {
+    final fake = await boot(t);
+    await t.tap(find.text('切换账号'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('添加账号'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 500));
+    expect(fake.ops, contains('addAccount'));
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+    expect(find.text('notes.txt'), findsOneWidget);
+    expect(find.text('130****0001'), findsOneWidget);
+    expect(fake.ops, isNot(contains('logout')));
+  });
+  testWidgets('account alias changes only the selected local profile', (
+    t,
+  ) async {
+    final fake = await boot(t);
+    await t.tap(find.text('切换账号'));
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('编辑备注'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextFormField), ' 工作盘 ');
+    await t.tap(find.text('保存'));
+    await t.pumpAndSettle();
+    expect(fake.mutation, {'ID': 'a', 'target': '工作盘'});
+    expect(find.text('工作盘'), findsOneWidget);
+    expect(fake.ops, isNot(contains('switchAccount')));
+  });
   testWidgets('restore skips QR and logout clears before next scan', (t) async {
     final fake = Fake();
     await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
     await t.pumpAndSettle();
-    expect(fake.ops, ['restore', 'jobs', 'pins', 'list', 'space', 'families']);
+    expect(fake.ops, [
+      'restore',
+      'accounts',
+      'jobs',
+      'pins',
+      'list',
+      'space',
+      'families',
+    ]);
     await t.tap(find.text('退出登录'));
     await t.pumpAndSettle();
     expect(fake.ops, [
       'restore',
+      'accounts',
       'jobs',
       'pins',
       'list',

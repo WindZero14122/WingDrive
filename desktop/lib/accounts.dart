@@ -1,0 +1,165 @@
+part of 'main.dart';
+
+extension Accounts on _DriveState {
+  String accountName(Map a) =>
+      (a['Alias'] ?? '').isEmpty ? a['Label'] : a['Alias'];
+  Future<void> editAlias(Map account) async {
+    var value = account['Alias'] as String? ?? '';
+    final label = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('账号备注 · ${account['Label']}'),
+        scrollable: true,
+        content: TextFormField(
+          autofocus: true,
+          initialValue: value,
+          maxLength: 24,
+          decoration: const InputDecoration(
+            labelText: '本机备注',
+            hintText: '留空恢复默认显示',
+          ),
+          onChanged: (v) => value = v,
+          onFieldSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, value.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || label == null) return;
+    await run('正在保存备注', () async {
+      final profiles =
+          await core!.call(
+                'accountAlias',
+                options: {'ID': account['ID'], 'target': label},
+              )
+              as List;
+      if (mounted) update(() => accounts = profiles.cast<Map>());
+    });
+  }
+
+  Widget accountTile(bool wide) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      const Divider(height: 1),
+      ListTile(
+        leading: const Icon(Icons.account_circle_outlined),
+        horizontalTitleGap: 8,
+        title: Text(
+          accounts.isEmpty ? '账号管理' : accountName(accounts.first),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: const Text('切换账号'),
+        trailing: const Icon(Icons.unfold_more, size: 18),
+        enabled: !busy,
+        onTap: () {
+          if (!wide) Navigator.pop(context);
+          manageAccounts();
+        },
+      ),
+      ListTile(
+        enabled: !busy,
+        leading: const Icon(Icons.logout),
+        title: const Text('退出登录'),
+        onTap: logout,
+      ),
+    ],
+  );
+
+  Future<void> manageAccounts() async {
+    if (busy) return;
+    final id = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('云盘账号'),
+        scrollable: true,
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final account in accounts)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    accountName(account),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    [
+                      if (accountName(account) != account['Label'])
+                        account['Label'],
+                      if (account['Current']) quota[''] ?? '当前账号' else '已登录',
+                    ].join('\n'),
+                  ),
+                  leading: IconButton(
+                    tooltip: '编辑备注',
+                    icon: const Icon(Icons.edit_outlined, size: 18),
+                    onPressed: () =>
+                        Navigator.pop(ctx, 'edit:${account['ID']}'),
+                  ),
+                  trailing: account['Current']
+                      ? Icon(
+                          Icons.check,
+                          color: Theme.of(ctx).colorScheme.primary,
+                        )
+                      : const Icon(Icons.chevron_right),
+                  onTap: account['Current']
+                      ? null
+                      : () => Navigator.pop(ctx, account['ID']),
+                ),
+              if (jobs.any(activeJob)) const Text('切换或添加账号前，请先暂停传输。'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+          FilledButton.icon(
+            onPressed: jobs.any(activeJob)
+                ? null
+                : () => Navigator.pop(ctx, ''),
+            icon: const Icon(Icons.person_add_alt),
+            label: const Text('添加账号'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || id == null) return;
+    if (id.startsWith('edit:')) {
+      await editAlias(accounts.firstWhere((a) => a['ID'] == id.substring(5)));
+      return;
+    }
+    if (jobs.any(activeJob)) {
+      notice('请先暂停传输');
+      return;
+    }
+    await run('正在切换账号', () async {
+      if (id.isEmpty) {
+        final ok = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => _ScanLogin(core!, add: true),
+        );
+        if (ok != true) return;
+      } else {
+        await core!.call('switchAccount', options: {'ID': id});
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).clearSnackBars();
+        await login(reuse: true);
+      }
+    });
+  }
+}

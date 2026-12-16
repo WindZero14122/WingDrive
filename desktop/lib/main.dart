@@ -16,6 +16,7 @@ part 'preview.dart';
 part 'transfers.dart';
 part 'share.dart';
 part 'recycle.dart';
+part 'accounts.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -117,6 +118,7 @@ class _DriveState extends State<Drive> with WindowListener {
   String family = '', path = '.', filter = '', activity = '';
   final spaces = {'': '个人云'};
   List rows = [];
+  List<Map> accounts = [];
   final selected = <String>{}, quota = <String, String>{};
   final back = <(String, String)>[], forward = <(String, String)>[];
   final pins = <Place>[], recent = <Place>[];
@@ -161,13 +163,14 @@ class _DriveState extends State<Drive> with WindowListener {
       notice('请先完成或移除未完成的传输任务');
       return;
     }
-    if (pins.isNotEmpty || jobs.isNotEmpty) {
+    final next = accounts.length > 1 ? accounts[1] : null;
+    if (pins.isNotEmpty || jobs.isNotEmpty || next != null) {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('退出登录？'),
           content: Text(
-            '将清除本机的 ${pins.length} 个收藏位置和 ${jobs.length} 条传输记录。云盘文件不会被删除。',
+            '将清除当前账号在本机的 ${pins.length} 个收藏位置和 ${jobs.length} 条传输记录。云盘文件不会被删除。${next == null ? '' : '\n\n退出后切换至 ${accountName(next)}。'}',
           ),
           actions: [
             TextButton(
@@ -185,12 +188,20 @@ class _DriveState extends State<Drive> with WindowListener {
       if (!mounted || confirmed != true) return;
     }
     await run('正在退出登录', () async {
-      await core!.call('logout');
-      if (mounted) login();
+      final result = await core!.call(
+        'logout',
+        options: {if (next != null) 'ID': next['ID']},
+      );
+      if (!mounted) return;
+      if (result == 'cleanupFailed' || result == 'switchedCleanupFailed')
+        notice('已退出，但未能清理本机传输记录');
+      await login(
+        reuse: result == 'switched' || result == 'switchedCleanupFailed',
+      );
     });
   }
 
-  Future<void> login({bool restore = false}) async {
+  Future<void> login({bool restore = false, bool reuse = false}) async {
     poll?.cancel();
     jobs = [];
     samples.clear();
@@ -198,13 +209,17 @@ class _DriveState extends State<Drive> with WindowListener {
     jobFilter = '全部';
     jobError = null;
     pendingRefresh.clear();
-    core?.close();
-    final c = core = widget.createCore();
+    if (!reuse) {
+      core?.close();
+      core = widget.createCore();
+    }
+    final c = core!;
     setState(() {
       signed = false;
       qr = error = null;
       spaces.removeWhere((id, _) => id != '');
       rows = [];
+      accounts = [];
       clearSelection();
       back.clear();
       pins.clear();
@@ -218,9 +233,9 @@ class _DriveState extends State<Drive> with WindowListener {
       busy = false;
     });
     try {
-      await c.start();
+      if (!reuse) await c.start();
       if (!mounted || core != c) return;
-      final restored = restore && await c.call('restore') == true;
+      final restored = reuse || restore && await c.call('restore') == true;
       if (!mounted || core != c) return;
       if (!restored)
         await c.call(
@@ -235,6 +250,9 @@ class _DriveState extends State<Drive> with WindowListener {
         qr = null;
       });
       await run('正在读取云盘', () async {
+        final profiles = await c.call('accounts') as List;
+        if (!mounted || core != c) return;
+        setState(() => accounts = profiles.cast<Map>());
         await pollJobs(initial: true);
         if (!mounted || core != c) return;
         poll = Timer.periodic(
@@ -566,12 +584,7 @@ class _DriveState extends State<Drive> with WindowListener {
                 ],
               ),
             ),
-            ListTile(
-              enabled: !busy,
-              leading: const Icon(Icons.logout),
-              title: const Text('退出登录'),
-              onTap: logout,
-            ),
+            accountTile(wide),
           ],
         ),
       ),

@@ -8,7 +8,7 @@ extension Sharing on _DriveState {
     final dialog = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _WebLogin(client),
+      builder: (_) => _ScanLogin(client),
     );
     return mounted && dialog == true;
   }
@@ -174,14 +174,15 @@ extension Sharing on _DriveState {
   }
 }
 
-class _WebLogin extends StatefulWidget {
-  const _WebLogin(this.client);
+class _ScanLogin extends StatefulWidget {
+  const _ScanLogin(this.client, {this.add = false});
+  final bool add;
   final Core client;
   @override
-  State<_WebLogin> createState() => _WebLoginState();
+  State<_ScanLogin> createState() => _ScanLoginState();
 }
 
-class _WebLoginState extends State<_WebLogin> {
+class _ScanLoginState extends State<_ScanLogin> {
   String? image, message;
   bool cancelled = false;
   @override
@@ -193,16 +194,16 @@ class _WebLoginState extends State<_WebLogin> {
   Future<void> login() async {
     try {
       await widget.client.call(
-        'authorizePortal',
+        widget.add ? 'addAccount' : 'authorizePortal',
         onCode: (url) {
           if (cancelled) {
-            widget.client.cancelPortal();
+            widget.client.cancelScan();
             return;
           }
           if (mounted) setState(() => image = url);
         },
       );
-      if (mounted) Navigator.pop(context, !cancelled);
+      if (mounted) Navigator.pop(context, widget.add || !cancelled);
     } catch (e) {
       if (!mounted) return;
       if (cancelled) {
@@ -219,7 +220,7 @@ class _WebLoginState extends State<_WebLogin> {
       return;
     }
     setState(() => cancelled = true);
-    widget.client.cancelPortal();
+    widget.client.cancelScan();
   }
 
   @override
@@ -229,7 +230,7 @@ class _WebLoginState extends State<_WebLogin> {
       if (!popped && !cancelled) cancel();
     },
     child: AlertDialog(
-      title: const Text('天翼云盘网页授权'),
+      title: Text(widget.add ? '添加账号' : '天翼云盘网页授权'),
       scrollable: true,
       content: Column(
         mainAxisSize: MainAxisSize.min,
@@ -237,7 +238,11 @@ class _WebLoginState extends State<_WebLogin> {
           if (message != null)
             Text(message!)
           else ...[
-            const Text('请用当前云盘账号扫码。退出客户端后需重新授权。'),
+            Text(
+              widget.add
+                  ? '使用天翼云盘 App 扫码，确认后切换到该账号。'
+                  : '请用当前云盘账号扫码。退出客户端后需重新授权。',
+            ),
             const SizedBox(height: 12),
             SizedBox.square(
               dimension: 190,

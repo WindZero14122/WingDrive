@@ -128,23 +128,26 @@ func (q *transferQueue) save() error {
 	q.dirty = false
 	return nil
 }
-func (q *transferQueue) logout() error {
+func (q *transferQueue) release(forget bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, t := range q.items {
-		if !t.finished() {
+		if forget && !t.finished() {
 			return errRunning
 		}
 	}
-	if err := os.Remove(q.file); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return errQueue
-	}
 	clear(q.credentials)
 	if q.lock != nil {
-		q.lock.Close()
+		defer q.lock.Close()
+	}
+	if forget {
+		if err := os.Remove(q.file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return errQueue
+		}
 	}
 	return nil
 }
+func (q *transferQueue) logout() error { return q.release(true) }
 func (s *session) transfers(parent context.Context, r request) (any, error) {
 	if s.queue == nil {
 		if !validToken(s.store.queueID) {

@@ -10,8 +10,8 @@ class Core {
   bool _backgroundPending = false;
   bool get idle => !_closed && _pending == null;
 
-  void cancelPortal() {
-    if (!_closed && _pending != null) _process?.stdin.writeln('!cancelPortal');
+  void cancelScan() {
+    if (!_closed && _pending != null) _process?.stdin.writeln('!cancelScan');
   }
 
   Future<void> start() async {

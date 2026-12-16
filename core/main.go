@@ -19,6 +19,7 @@ import (
 )
 
 type request struct {
+	scan                            context.Context
 	Page                            int
 	ConfirmPurge                    bool
 	Link, Password                  string
@@ -82,12 +83,12 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 				stop()
 				stop = nil
 			}
-			if line == "!cancelPortal" {
+			if line == "!cancelPortal" || line == "!cancelScan" {
 				continue
 			}
 			parent := ctx
 			var header struct{ Op string }
-			if json.Unmarshal(lines.Bytes(), &header) == nil && header.Op == "authorizePortal" {
+			if json.Unmarshal(lines.Bytes(), &header) == nil && (header.Op == "authorizePortal" || header.Op == "addAccount") {
 				auth, cancelAuth := context.WithCancel(ctx)
 				parent, stop = auth, cancelAuth
 			}
@@ -100,10 +101,21 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 			emit(map[string]string{"error": "请求格式错误"})
 			continue
 		}
+		// Transfer workers must outlive the cancellable QR request.
+		if r.Op == "addAccount" {
+			r.scan = cmd.parent
+			cmd.parent = ctx
+		}
 		result, err := run(cmd.parent, r)
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, errStale):
+				message = "其他窗口已更改账号，请重新启动客户端"
+			case errors.Is(err, errIdentity):
+				message = "无法核对账号，已保留原登录状态"
+			case errors.Is(err, errAccountLimit):
+				message = "最多保存 8 个账号，请先退出一个账号"
 			case errors.Is(err, app.ErrRecycle):
 				message = "无法读取个人云回收站，请检查网络或重新进行网页授权"
 			case errors.Is(err, app.ErrPortal):
@@ -148,7 +160,7 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 				message = "没有文件访问权限"
 			case errors.Is(err, io.ErrUnexpectedEOF):
 				message = "传输大小不符，请重试"
-			case r.Op == "login":
+			case r.Op == "login" || r.Op == "addAccount":
 				message = "二维码已失效或登录服务不可用，请刷新"
 			}
 			emit(map[string]string{"error": message})
@@ -167,6 +179,9 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	}
 	timeout := 45 * time.Second
 	if r.Op == "login" {
+		if s.client != nil || s.queue != nil {
+			return nil, fs.ErrPermission
+		}
 		s.store.pins = nil
 		s.store.queueID = ""
 		timeout = 2 * time.Minute
@@ -178,6 +193,9 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	defer cancel()
 	switch r.Op {
 	case "restore":
+		if s.queue != nil {
+			return nil, fs.ErrPermission
+		}
 		c, err := s.store.load()
 		if errors.Is(err, fs.ErrNotExist) {
 			s.client = nil
@@ -189,21 +207,31 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		s.attach(c)
 		return true, nil
 	case "logout":
-		if s.queue == nil && s.client != nil {
-			if _, err := s.transfers(parent, request{Op: "jobs"}); err != nil {
-				return nil, err
-			}
+		if s.client == nil {
+			return nil, fs.ErrPermission
 		}
-		if s.queue != nil {
-			if err := s.queue.logout(); err != nil {
-				return nil, err
+		if len(s.store.others) > 0 {
+			if r.ID == "" {
+				return nil, fs.ErrPermission
 			}
-			s.queue = nil
+			err := s.activate(parent, r.ID, nil, true)
+			if errors.Is(err, errCleanup) {
+				return "switchedCleanupFailed", nil
+			}
+			return "switched", err
+		}
+		if err := s.canLeave(parent, true); err != nil {
+			return nil, err
 		}
 		if err := s.store.clear(); err != nil {
 			return nil, err
 		}
+		err := s.queue.logout()
+		s.queue = nil
 		s.client = nil
+		if err != nil {
+			return "cleanupFailed", nil
+		}
 		return true, nil
 	}
 	if r.Op == "login" {
@@ -222,6 +250,29 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		return nil, fs.ErrPermission
 	}
 	switch r.Op {
+	case "accounts":
+		return s.store.accounts(s.client)
+	case "accountAlias":
+		return s.setAlias(r.ID, r.Target)
+	case "switchAccount":
+		return true, s.activate(parent, r.ID, nil, false)
+	case "addAccount":
+		if err := s.canLeave(parent, false); err != nil {
+			return nil, err
+		}
+		if r.scan == nil {
+			r.scan = parent
+		}
+		auth, stop := context.WithTimeout(r.scan, 2*time.Minute)
+		defer stop()
+		c := app.New("", "")
+		if err := c.LoginWithQR(auth, func(url string) { s.emit(map[string]string{"qr": url}) }); err != nil {
+			return nil, err
+		}
+		if err := auth.Err(); err != nil {
+			return nil, err
+		}
+		return true, s.activate(parent, "", c, false)
 	case "recycle", "restoreItem", "purgeItem":
 		if r.Family != "" {
 			return nil, fs.ErrPermission

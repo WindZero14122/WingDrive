@@ -1,6 +1,6 @@
 name: wingdrive
 publish_to: none
-version: 0.4.1+11
+version: 0.4.2+12
 environment:
   sdk: ^3.8.0
 dependencies:
