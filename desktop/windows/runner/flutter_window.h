@@ -5,6 +5,8 @@
 #include <flutter/flutter_view_controller.h>
 
 #include <memory>
+#include <deque>
+#include <string>
 
 #include "win32_window.h"
 
@@ -23,6 +25,7 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  std::deque<std::string> uploads_;
   // The project to run.
   flutter::DartProject project_;
 

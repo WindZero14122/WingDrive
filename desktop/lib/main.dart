@@ -5,6 +5,7 @@ import 'document.dart';
 import 'pdf.dart';
 import 'dart:convert';
 import 'dart:async';
+import 'dart:io' show FileSystemEntity, FileSystemEntityType;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:flutter/services.dart';
@@ -17,8 +18,9 @@ part 'transfers.dart';
 part 'share.dart';
 part 'recycle.dart';
 part 'accounts.dart';
+part 'integration.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
   await windowManager.ensureInitialized();
@@ -68,7 +70,12 @@ Future<void> main() async {
           ),
         ),
       ),
-      home: const Drive(native: true),
+      home: Drive(
+        native: true,
+        uploadPath: args.length == 2 && args.first == '--upload'
+            ? args.last
+            : null,
+      ),
     ),
   );
 }
@@ -96,10 +103,12 @@ class Drive extends StatefulWidget {
     super.key,
     this.createCore = Core.new,
     this.native = false,
+    this.uploadPath,
     this.pickDirectory = getDirectoryPath,
   });
   final Future<String?> Function({String? confirmButtonText}) pickDirectory;
   final bool native;
+  final String? uploadPath;
   final Core Function() createCore;
   @override
   State<Drive> createState() => _DriveState();
@@ -107,6 +116,8 @@ class Drive extends StatefulWidget {
 
 class _DriveState extends State<Drive> with WindowListener {
   bool closing = false;
+  bool readingUpload = false;
+  late String? requestedUpload = widget.uploadPath;
   @override
   void onWindowClose() {
     if (jobs.any(activeJob)) unawaited(handleClose());
@@ -255,10 +266,10 @@ class _DriveState extends State<Drive> with WindowListener {
         setState(() => accounts = profiles.cast<Map>());
         await pollJobs(initial: true);
         if (!mounted || core != c) return;
-        poll = Timer.periodic(
-          const Duration(milliseconds: 600),
-          (_) => pollJobs(),
-        );
+        poll = Timer.periodic(const Duration(milliseconds: 600), (_) {
+          pollJobs();
+          checkUpload();
+        });
         final stored = await c.call('pins') as List? ?? [];
         if (!mounted || core != c) return;
         pins.addAll(
@@ -581,6 +592,15 @@ class _DriveState extends State<Drive> with WindowListener {
                     },
                   ),
                   ...places(wide),
+                  ListTile(
+                    leading: const Icon(Icons.desktop_windows_outlined),
+                    title: const Text('Windows 设置'),
+                    enabled: !busy,
+                    onTap: () {
+                      if (!wide) Navigator.pop(context);
+                      run('正在读取设置', windowsSettings);
+                    },
+                  ),
                 ],
               ),
             ),

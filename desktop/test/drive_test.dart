@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -180,6 +181,68 @@ class Fake extends Core {
 }
 
 void main() {
+  test('Explorer rejects relative, network and deceptive paths', () {
+    expect(validUploadPath(r'D:\资料\a b.pdf'), isTrue);
+    for (final path in [
+      r'C:\',
+      r'C:\..\a',
+      r'\\server\share',
+      r'C:\a:b',
+      'C:\\a\u202eb',
+      r'.\x',
+    ]) {
+      expect(validUploadPath(path), isFalse);
+    }
+  });
+  for (final confirm in [false, true]) {
+    testWidgets('Explorer upload requires confirmation: $confirm', (t) async {
+      final fake = Fake();
+      final local = File('pubspec.yaml').absolute.path;
+      if (!confirm) {
+        t.view.physicalSize = const Size(420, 388);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+      }
+      await t.pumpWidget(
+        MaterialApp(
+          home: Drive(createCore: () => fake, uploadPath: local),
+        ),
+      );
+      await t.pumpAndSettle();
+      await t.pump(const Duration(milliseconds: 650));
+      await t.pumpAndSettle();
+      expect(find.text('上传 · 130****0001'), findsOneWidget);
+      expect(find.text(local), findsOneWidget);
+      expect(fake.ops, isNot(contains('enqueue')));
+      if (confirm) {
+        await t.tap(find.byType(DropdownButton<String>));
+        await t.pumpAndSettle();
+        await t.tap(find.textContaining('我们的家').last);
+        await t.pumpAndSettle();
+        await t.tap(find.text('家庭相册'));
+        await t.pumpAndSettle();
+      }
+      await t.tap(find.text(confirm ? '上传到此处' : '取消'));
+      await t.pump();
+      if (confirm) {
+        await t.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        await t.pumpAndSettle();
+        expect(fake.mutation?['Tasks'], [
+          {
+            'Upload': true,
+            'Local': local,
+            'Dir': false,
+            'Family': '12',
+            'Path': '家庭相册',
+          },
+        ]);
+      } else {
+        expect(fake.ops, isNot(contains('enqueue')));
+      }
+    }, skip: !Platform.isWindows);
+  }
   for (final choice in {
     '保留两份': 'keepBoth',
     '跳过': 'skip',

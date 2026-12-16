@@ -497,6 +497,8 @@ extension Explorer on _DriveState {
   }
 
   Future<(String, String)?> destination(String op, List<Map> items) {
+    final upload = op == 'upload';
+    final action = upload ? '上传到' : commands[op]!.$1;
     var id = family, dir = path;
     Future<dynamic> read() => core!.call('list', family: id, path: dir);
     var pending = read();
@@ -510,6 +512,7 @@ extension Explorer on _DriveState {
             pending = read();
           });
           final allowed =
+              upload ||
               id != family ||
               dir != path &&
                   !items.any((e) {
@@ -526,18 +529,36 @@ extension Explorer on _DriveState {
                   ? (snapshot.data as List).where((e) => e['Dir']).toList()
                   : [];
               return AlertDialog(
-                title: Text('${commands[op]!.$1} · ${items.length} 项'),
+                insetPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
+                ),
+                title: Text(
+                  upload
+                      ? '上传 · ${accountName(accounts.first)}'
+                      : '$action · ${items.length} 项',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
                 content: SizedBox(
                   width: 420,
-                  height: 310,
+                  height: upload ? 390 : 310,
                   child: Column(
                     children: [
+                      if (upload)
+                        SizedBox(
+                          height: 54,
+                          child: SingleChildScrollView(
+                            child: SelectableText(items.single['Local']),
+                          ),
+                        ),
                       DropdownButton<String>(
                         value: id,
                         isExpanded: true,
                         items: [
                           for (final s in spaces.entries)
-                            if (s.key == family ||
+                            if (upload ||
+                                s.key == family ||
                                 op == 'copy' &&
                                     (family.isEmpty || s.key.isEmpty))
                               DropdownMenuItem(
@@ -616,7 +637,7 @@ extension Explorer on _DriveState {
                     onPressed: ready && allowed
                         ? () => Navigator.pop(ctx, (id, dir))
                         : null,
-                    child: Text('${commands[op]!.$1}此处'),
+                    child: Text('${action}此处'),
                   ),
                 ],
               );

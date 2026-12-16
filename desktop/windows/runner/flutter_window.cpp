@@ -5,6 +5,7 @@
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
 #include "resource.h"
+#include "integration.h"
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -44,6 +45,24 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  flutter::MethodChannel<flutter::EncodableValue> system(
+      flutter_controller_->engine()->messenger(), "wingdrive/integration",
+      &flutter::StandardMethodCodec::GetInstance());
+  system.SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() == "next") {
+      if (uploads_.empty()) { result->Success(); return; }
+      result->Success(flutter::EncodableValue(uploads_.front()));
+      uploads_.pop_front();
+      return;
+    }
+    if (call.method_name() != "startup" && call.method_name() != "menu") {
+      result->NotImplemented(); return;
+    }
+    const bool* enable = call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
+    int state = integration::Setting(HKEY_CURRENT_USER, integration::Executable(),
+        call.method_name() == "startup", enable ? (*enable ? 1 : 0) : -1);
+    result->Success(flutter::EncodableValue(state));
+  });
   flutter::MethodChannel<flutter::EncodableValue> tray(
       flutter_controller_->engine()->messenger(), "wingdrive/tray",
       &flutter::StandardMethodCodec::GetInstance());
@@ -97,6 +116,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   static const UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+  if (message == WM_COPYDATA) {
+    auto packet = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    if (!packet || packet->dwData != integration::upload_id || !packet->lpData ||
+        !packet->cbData || packet->cbData > 131072 || uploads_.size() >= 16 ||
+        memchr(packet->lpData, 0, packet->cbData) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            static_cast<const char*>(packet->lpData), static_cast<int>(packet->cbData), nullptr, 0)) return 0;
+    uploads_.emplace_back(static_cast<const char*>(packet->lpData), packet->cbData);
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    PostMessageW(hwnd, kTrayMessage, 0, WM_LBUTTONUP);
+    return 1;
+  }
   if (message == WM_DESTROY || message == kTrayMessage || message == taskbar_created) {
     if (message == kTrayMessage && lparam != WM_LBUTTONUP &&
         lparam != WM_RBUTTONUP && lparam != NIN_BALLOONUSERCLICK) return 0;
