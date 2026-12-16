@@ -70,3 +70,31 @@ func TestCloseCancelsRequest(t *testing.T) {
 		t.Fatal("still running")
 	}
 }
+
+func TestCancelPortalPreservesSession(t *testing.T) {
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	events := make(chan string, 3)
+	go serve(r, func(ctx context.Context, req request) (any, error) {
+		if req.Op == "authorizePortal" {
+			events <- "start"
+			<-ctx.Done()
+			events <- "stop"
+		} else if ctx.Err() == nil {
+			events <- req.Op
+		}
+		return nil, nil
+	}, func(any) {})
+	go io.WriteString(w, "{\"op\":\"authorizePortal\"}\n!cancelPortal\n{\"op\":\"list\"}\n")
+	for _, want := range []string{"start", "stop", "list"} {
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatal(got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout")
+		}
+	}
+}

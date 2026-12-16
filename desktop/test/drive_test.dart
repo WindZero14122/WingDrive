@@ -26,6 +26,30 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'portalStatus') return true;
+    if (op == 'recycle')
+      return {
+        'Total': 1,
+        'More': false,
+        'Items': [
+          {
+            'ID': '91',
+            'Name': 'old.md',
+            'Dir': false,
+            'Known': true,
+            'Modified': '2026-12-15',
+            'Path': '/notes',
+          },
+        ],
+      };
+    if (op == 'share') {
+      mutation = options;
+      return {'URL': 'https://cloud.189.cn/t/abcd1234', 'Password': '1234'};
+    }
+    if (op == 'inspectShare') {
+      mutation = options;
+      return ['a.txt', 'b.txt'];
+    }
     if (op == 'limits') return {'Parallel': 3, 'UpKiB': 0, 'DownKiB': 0};
     if (op == 'setLimits') {
       mutation = options;
@@ -546,6 +570,80 @@ void main() {
       expect(find.text('notes.txt'), findsOneWidget);
     },
   );
+  testWidgets('private link requires confirmation and selected duration', (
+    t,
+  ) async {
+    final fake = await boot(t);
+    Future<void> tap(Finder f) async {
+      await t.tap(f);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+    }
+
+    await tap(find.text('notes.txt'));
+    await tap(find.byTooltip('更多操作'));
+    await tap(find.text('创建私密分享'));
+    expect(fake.ops, isNot(contains('share')));
+    await tap(find.text('1 天').first);
+    await tap(find.text('7 天').last);
+    await tap(find.text('创建链接'));
+    expect(fake.mutation, {'ID': '2', 'days': 7});
+    expect(find.textContaining('访问码：1234'), findsOneWidget);
+    await tap(find.text('关闭'));
+  });
+  testWidgets('share preview can be cancelled before saving', (t) async {
+    final fake = await boot(t);
+    Future<void> tap(Finder f) async {
+      await t.tap(f);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+    }
+
+    for (final action in ['取消', '确认转存']) {
+      await tap(find.byTooltip('更多操作'));
+      await tap(find.text('转存分享'));
+      await t.enterText(
+        find
+            .descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(TextField),
+            )
+            .first,
+        'https://cloud.189.cn/t/abcd1234',
+      );
+      await t.pump();
+      await tap(find.text('查看内容'));
+      expect(find.text('转存 2 项？'), findsOneWidget);
+      expect(fake.ops, isNot(contains('saveShare')));
+      await tap(find.text(action));
+    }
+    expect(fake.ops.where((op) => op == 'saveShare'), hasLength(1));
+  });
+  for (final purge in [false, true]) {
+    testWidgets('recycle requires explicit confirmation purge=$purge', (
+      t,
+    ) async {
+      final fake = await boot(t);
+      Future<void> tap(Finder f) async {
+        await t.tap(f);
+        await t.pump();
+        await t.pump(const Duration(milliseconds: 500));
+      }
+
+      await tap(find.text('个人云回收站'));
+      expect(find.text('old.md'), findsOneWidget);
+      final label = purge ? '彻底删除' : '还原';
+      final op = purge ? 'purgeItem' : 'restoreItem';
+      await tap(find.byTooltip(label));
+      await tap(find.text('取消'));
+      expect(fake.ops, isNot(contains(op)));
+      await tap(find.byTooltip(label));
+      await tap(find.text('确认$label'));
+      expect(fake.ops.where((s) => s == op), hasLength(1));
+      expect(fake.mutation, {'ID': '91', if (purge) 'confirmPurge': true});
+      await tap(find.byTooltip('关闭回收站'));
+    });
+  }
   testWidgets('copy sends selected ID and explicit family destination', (
     t,
   ) async {

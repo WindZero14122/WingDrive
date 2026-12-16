@@ -19,6 +19,10 @@ import (
 )
 
 type request struct {
+	Page                            int
+	ConfirmPurge                    bool
+	Link, Password                  string
+	Days                            int
 	Limits                          limits
 	Tasks                           []transferSpec
 	ID                              string
@@ -35,10 +39,12 @@ type item struct {
 	Modified string
 }
 type session struct {
-	queue  *transferQueue
-	store  vault
-	client *app.Client
-	emit   func(any)
+	bin          *app.RecyclePage
+	pendingShare *app.SharePreview
+	queue        *transferQueue
+	store        vault
+	client       *app.Client
+	emit         func(any)
 }
 
 func main() {
@@ -53,26 +59,63 @@ func main() {
 func serve(in io.Reader, run func(context.Context, request) (any, error), emit func(any)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	commands := make(chan string)
+	type command struct {
+		line   string
+		parent context.Context
+	}
+	commands := make(chan command)
 	go func() {
 		defer close(commands)
 		defer cancel()
 		lines := bufio.NewScanner(in)
 		lines.Buffer(make([]byte, 4096), 4<<20)
+		var stop context.CancelFunc
+		defer func() {
+			if stop != nil {
+				stop()
+			}
+		}()
 		for lines.Scan() {
-			commands <- lines.Text()
+			line := lines.Text()
+			// The desktop uses a one-way control line while waiting for a QR response.
+			if stop != nil {
+				stop()
+				stop = nil
+			}
+			if line == "!cancelPortal" {
+				continue
+			}
+			parent := ctx
+			var header struct{ Op string }
+			if json.Unmarshal(lines.Bytes(), &header) == nil && header.Op == "authorizePortal" {
+				auth, cancelAuth := context.WithCancel(ctx)
+				parent, stop = auth, cancelAuth
+			}
+			commands <- command{line, parent}
 		}
 	}()
-	for line := range commands {
+	for cmd := range commands {
 		var r request
-		if json.Unmarshal([]byte(line), &r) != nil {
+		if json.Unmarshal([]byte(cmd.line), &r) != nil {
 			emit(map[string]string{"error": "请求格式错误"})
 			continue
 		}
-		result, err := run(ctx, r)
+		result, err := run(cmd.parent, r)
 		if err != nil {
 			message := "云盘请求失败，请检查网络或重新登录"
 			switch {
+			case errors.Is(err, app.ErrRecycle):
+				message = "无法读取个人云回收站，请检查网络或重新进行网页授权"
+			case errors.Is(err, app.ErrPortal):
+				message = "网页授权未完成，请重新扫码"
+			case errors.Is(err, app.ErrMismatch):
+				message = "账号不匹配或无法核对，请使用当前云盘账号扫码"
+			case errors.Is(err, app.ErrShareCreate):
+				message = "无法确认分享结果，请先在天翼云盘的我的分享中核对，避免重复创建"
+			case errors.Is(err, app.ErrShareLarge):
+				message = "分享超过 500 项，请分批转存"
+			case errors.Is(err, app.ErrShare):
+				message = "无法读取分享，请检查链接、访问码或重新授权"
 			case errors.Is(err, errFull):
 				message = "传输记录最多 500 项，请清除已完成记录或分批添加"
 			case errors.Is(err, errUnsafeTree):
@@ -116,6 +159,12 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 }
 
 func (s *session) run(parent context.Context, r request) (any, error) {
+	if r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" {
+		s.bin = nil
+	}
+	if r.Op != "saveShare" && r.Op != "jobs" {
+		s.pendingShare = nil
+	}
 	timeout := 45 * time.Second
 	if r.Op == "login" {
 		s.store.pins = nil
@@ -173,6 +222,24 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		return nil, fs.ErrPermission
 	}
 	switch r.Op {
+	case "recycle", "restoreItem", "purgeItem":
+		if r.Family != "" {
+			return nil, fs.ErrPermission
+		}
+		if r.Op == "recycle" {
+			result, err := s.client.Recycle(ctx, r.Page)
+			if err != nil {
+				return nil, err
+			}
+			s.bin = &result
+			return result, nil
+		}
+		bin := s.bin
+		s.bin = nil
+		if bin == nil || r.Op == "purgeItem" && !r.ConfirmPurge {
+			return nil, fs.ErrPermission
+		}
+		return nil, s.client.ChangeRecycled(ctx, *bin, r.ID, r.Op == "purgeItem")
 	case "openLocal", "revealLocal":
 		if s.queue == nil {
 			return nil, fs.ErrPermission
@@ -197,6 +264,40 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	}
 	if !fs.ValidPath(r.Path) || strings.ContainsAny(r.Path, "\\\x00") {
 		return nil, fs.ErrInvalid
+	}
+	switch r.Op {
+	case "portalStatus", "authorizePortal", "share", "inspectShare", "saveShare":
+		if r.Family != "" {
+			return nil, fs.ErrPermission
+		}
+		switch r.Op {
+		case "portalStatus":
+			return s.client.HasPortal(), nil
+		case "authorizePortal":
+			auth, stop := context.WithTimeout(parent, 2*time.Minute)
+			defer stop()
+			return nil, s.client.AuthorizePortal(auth, func(url string) { s.emit(map[string]string{"qr": url}) })
+		case "share":
+			return s.client.CreatePrivateLink(ctx, r.Path, r.ID, r.Days)
+		case "inspectShare":
+			preview, err := s.client.InspectShare(ctx, r.Link, r.Password, r.Path)
+			if err != nil {
+				return nil, err
+			}
+			s.pendingShare = &preview
+			names := make([]string, 0, len(preview.Items))
+			for _, item := range preview.Items {
+				names = append(names, item.Name)
+			}
+			return names, nil
+		case "saveShare":
+			preview := s.pendingShare
+			s.pendingShare = nil
+			if preview == nil {
+				return nil, drive.ErrChanged
+			}
+			return nil, s.client.SaveShare(ctx, *preview, r.Path)
+		}
 	}
 	d := s.client.Personal()
 	if r.Family != "" {

@@ -14,6 +14,8 @@ part 'explorer.dart';
 part 'places.dart';
 part 'preview.dart';
 part 'transfers.dart';
+part 'share.dart';
+part 'recycle.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -530,6 +532,27 @@ class _DriveState extends State<Drive> with WindowListener {
                     onTap: () => run('正在读取家庭云', families),
                   ),
                   transferLink(wide),
+                  ListTile(
+                    leading: const Icon(Icons.delete_outline),
+                    title: const Text('个人云回收站'),
+                    enabled: !busy,
+                    onTap: () {
+                      if (!wide) Navigator.pop(context);
+                      run('正在读取回收站', openRecycle);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.qr_code_2),
+                    title: const Text('网页授权'),
+                    enabled: !busy,
+                    onTap: () {
+                      if (!wide) Navigator.pop(context);
+                      run('正在授权', () async {
+                        if (await authorizeWeb(renew: true) && mounted)
+                          notice('网页授权成功');
+                      });
+                    },
+                  ),
                   ListTile(
                     leading: const Icon(Icons.settings_outlined),
                     title: const Text('传输设置'),

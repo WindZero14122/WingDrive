@@ -9,6 +9,8 @@ const commands = {
   'path': ('复制路径', Icons.link),
   'info': ('属性', Icons.info_outline),
   'preview': ('预览', Icons.visibility_outlined),
+  'share': ('创建私密分享', Icons.share_outlined),
+  'import': ('转存分享', Icons.add_link),
 };
 
 extension Explorer on _DriveState {
@@ -369,6 +371,8 @@ extension Explorer on _DriveState {
   }
 
   bool enabled(String op) => switch (op) {
+    'share' => family.isEmpty && selected.length == 1,
+    'import' => family.isEmpty,
     'preview' => selected.length == 1 && previewKind(chosen.single) != null,
     'path' => true,
     'info' || 'rename' => selected.length == 1,
@@ -387,17 +391,18 @@ extension Explorer on _DriveState {
 
   List<PopupMenuEntry<String>> menuItems() => [
     for (final c in commands.entries)
-      PopupMenuItem(
-        value: c.key,
-        enabled: enabled(c.key),
-        child: Row(
-          children: [
-            Icon(c.value.$2, size: 19),
-            const SizedBox(width: 12),
-            Text(c.value.$1),
-          ],
+      if (family.isEmpty || !{'share', 'import'}.contains(c.key))
+        PopupMenuItem(
+          value: c.key,
+          enabled: enabled(c.key),
+          child: Row(
+            children: [
+              Icon(c.value.$2, size: 19),
+              const SizedBox(width: 12),
+              Text(c.value.$1),
+            ],
+          ),
         ),
-      ),
   ];
   void perform(String op) {
     if (busy || !enabled(op)) return;
@@ -419,6 +424,10 @@ extension Explorer on _DriveState {
     final base = '${spaces[family] ?? family}:/${path == '.' ? '' : '$path/'}';
     run('正在处理所选项目', () async {
       switch (op) {
+        case 'share':
+          return createShare(items.single);
+        case 'import':
+          return importShare();
         case 'download':
           return downloadFiles(items);
         case 'rename':

@@ -10,6 +10,10 @@ class Core {
   bool _backgroundPending = false;
   bool get idle => !_closed && _pending == null;
 
+  void cancelPortal() {
+    if (!_closed && _pending != null) _process?.stdin.writeln('!cancelPortal');
+  }
+
   Future<void> start() async {
     final file = File(
       Platform.resolvedExecutable,

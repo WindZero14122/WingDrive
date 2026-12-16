@@ -15,6 +15,7 @@ import (
 )
 
 type Client struct {
+	web       portal
 	onRefresh func() error
 	invoker   *invoker.Invoker
 	conf      *invoker.Config
