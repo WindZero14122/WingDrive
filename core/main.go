@@ -418,7 +418,11 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	}
 	switch r.Op {
 	case "space":
-		return d.Space(ctx)
+		space, err := d.Space(ctx)
+		if r.Family != "" || !safeNickname(space.Nickname) {
+			space.Nickname = ""
+		}
+		return space, err
 	case "image", "text", "thumb", "pdf":
 		return s.preview(ctx, d, r)
 	case "stream":

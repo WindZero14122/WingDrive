@@ -23,6 +23,7 @@ const (
 )
 
 type Space struct {
+	Nickname  string `json:"nickname,omitempty"`
 	Available uint64 `json:"available,omitempty"`
 	Capacity  uint64 `json:"capacity,omitempty"`
 }

@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, DragStartBehavior;
 import 'package:file_selector/file_selector.dart';
 import 'core.dart';
 import 'document.dart';
 import 'pdf.dart';
 import 'dart:convert';
 import 'dart:async';
+import 'dart:math' show max;
 import 'dart:io'
     show Directory, FileSystemEntity, FileSystemEntityType, FileSystemEvent;
 import 'package:media_kit/media_kit.dart';
@@ -13,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:window_manager/window_manager.dart';
 part 'explorer.dart';
+part 'marquee.dart';
 part 'places.dart';
 part 'preview.dart';
 part 'transfers.dart';
@@ -812,6 +816,27 @@ class _DriveState extends State<Drive> with WindowListener {
                                   icon: const Icon(Icons.manage_search),
                                 ),
                                 hintText: '搜索当前目录',
+                                suffixIcon: PopupMenuButton<String>(
+                                  tooltip: '搜索范围',
+                                  enabled: !busy && filter.trim().isNotEmpty,
+                                  icon: const Icon(Icons.arrow_drop_down),
+                                  onSelected: (scope) =>
+                                      searchTree(scope: scope),
+                                  itemBuilder: (_) => const [
+                                    PopupMenuItem(
+                                      value: 'here',
+                                      child: Text('此处及子文件夹'),
+                                    ),
+                                    PopupMenuItem(
+                                      value: 'drive',
+                                      child: Text('当前云盘'),
+                                    ),
+                                    PopupMenuItem(
+                                      value: 'all',
+                                      child: Text('所有云盘'),
+                                    ),
+                                  ],
+                                ),
                                 border: OutlineInputBorder(),
                               ),
                             ),

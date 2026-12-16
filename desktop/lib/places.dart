@@ -138,28 +138,36 @@ extension Places on _DriveState {
     }
   }
 
-  void searchTree() {
+  void searchTree({String scope = 'here'}) {
     final term = filter.trim();
     if (term.isEmpty || busy) return;
     run('正在搜索', () async {
-      final result = await showDialog<Place>(
+      final result = await showDialog<(Place, String, String)>(
         context: context,
         barrierDismissible: false,
         builder: (_) => _TreeSearch(
           core: core!,
-          family: family,
-          root: path,
-          initial: rows,
+          spaces: Map.of(spaces),
+          roots: scope == 'all'
+              ? [for (final id in spaces.keys) (id, '.')]
+              : [(family, scope == 'drive' ? '.' : path)],
+          initial: scope == 'here' ? rows : null,
+          scope: switch (scope) {
+            'all' => '所有云盘',
+            'drive' => '当前云盘',
+            _ => '此处及子文件夹',
+          },
           term: term,
         ),
       );
       if (result == null || !mounted) return;
-      await load(family, result.$1);
+      await load(result.$1.$1, result.$1.$2);
       if (!mounted) return;
       update(() {
         query.clear();
         filter = '';
-        if (result.$2.isNotEmpty && rows.any((e) => e['Name'] == result.$2))
+        if (result.$2.isNotEmpty &&
+            rows.any((e) => e['Name'] == result.$2 && e['ID'] == result.$3))
           selected.add(result.$2);
       });
     });
@@ -169,35 +177,40 @@ extension Places on _DriveState {
 class _TreeSearch extends StatefulWidget {
   const _TreeSearch({
     required this.core,
-    required this.family,
-    required this.root,
+    required this.spaces,
+    required this.roots,
+    required this.scope,
     required this.initial,
     required this.term,
   });
   final Core core;
-  final String family, root, term;
-  final List initial;
+  final String scope, term;
+  final Map<String, String> spaces;
+  final List<Place> roots;
+  final List? initial;
   @override
   State<_TreeSearch> createState() => _TreeSearchState();
 }
 
 class _TreeSearchState extends State<_TreeSearch> {
-  final queue = <String>[], seen = <String>{}, hits = <(String, Map)>[];
+  final queue = <Place>[], seen = <Place>{}, hits = <(Place, Map)>[];
   int cursor = 0, failed = 0;
   bool scanning = false, stop = false;
   @override
   void initState() {
     super.initState();
-    collect(widget.root, widget.initial);
+    queue.addAll(widget.roots);
+    if (widget.initial != null) collect(queue[cursor++], widget.initial!);
     scan();
   }
 
-  void collect(String dir, List entries) {
+  void collect(Place dir, List entries) {
     for (final e in entries) {
       final String name = e['Name'];
       if (name.toLowerCase().contains(widget.term.toLowerCase()))
         hits.add((dir, e as Map));
-      if (e['Dir'] && seen.add(e['ID'])) queue.add(child(dir, name));
+      if (e['Dir'] && seen.add((dir.$1, e['ID'] as String)))
+        queue.add((dir.$1, child(dir.$2, name)));
     }
   }
 
@@ -212,7 +225,7 @@ class _TreeSearchState extends State<_TreeSearch> {
       final dir = queue[cursor++];
       try {
         final entries =
-            await widget.core.call('list', family: widget.family, path: dir)
+            await widget.core.call('list', family: dir.$1, path: dir.$2)
                 as List;
         if (!mounted) return;
         collect(dir, entries);
@@ -229,7 +242,7 @@ class _TreeSearchState extends State<_TreeSearch> {
     canPop: !scanning,
     child: AlertDialog(
       title: Text(
-        '搜索“${widget.term}”',
+        '${widget.scope} · “${widget.term}”',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
@@ -240,7 +253,7 @@ class _TreeSearchState extends State<_TreeSearch> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '${hits.length} 项匹配，已查 ${cursor + 1} 个目录${failed == 0 ? '' : '，$failed 个读取失败'}${cursor < queue.length && !scanning ? '，未查完' : ''}',
+              '${hits.length} 项匹配，已查 $cursor 个目录${failed == 0 ? '' : '，$failed 个读取失败'}${cursor < queue.length && !scanning ? '，未查完' : ''}',
             ),
             if (scanning) const LinearProgressIndicator(),
             Expanded(
@@ -263,7 +276,7 @@ class _TreeSearchState extends State<_TreeSearch> {
                             overflow: TextOverflow.ellipsis,
                           ),
                           subtitle: Text(
-                            dir == '.' ? '/' : '/$dir',
+                            '${widget.spaces[dir.$1]}:/${dir.$2 == '.' ? '' : dir.$2}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -273,7 +286,9 @@ class _TreeSearchState extends State<_TreeSearch> {
                           ),
                           onTap: () => Navigator.pop(
                             context,
-                            folder ? (child(dir, name), '') : (dir, name),
+                            folder
+                                ? ((dir.$1, child(dir.$2, name)), '', '')
+                                : (dir, name, e['ID'] as String),
                           ),
                         );
                       },

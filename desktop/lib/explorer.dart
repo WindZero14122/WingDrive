@@ -276,22 +276,26 @@ extension Explorer on _DriveState {
                           : '文件夹为空',
                     ),
                   )
-                : grid
-                ? GridView.builder(
-                    key: ValueKey((family, path)),
-                    gridDelegate:
-                        const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 154,
-                          mainAxisExtent: 120,
-                        ),
-                    itemCount: visible.length,
-                    itemBuilder: tile,
-                  )
-                : ListView.builder(
-                    key: ValueKey((family, path)),
-                    itemExtent: 46,
-                    itemCount: visible.length,
-                    itemBuilder: tile,
+                : _Marquee(
+                    key: ValueKey((
+                      family,
+                      path,
+                      grid,
+                      filter,
+                      sortKey,
+                      ascending,
+                    )),
+                    grid: grid,
+                    enabled: !busy,
+                    entries: visible,
+                    tile: tile,
+                    selected: selected,
+                    focus: filesFocus,
+                    change: (names) => update(() {
+                      clearSelection();
+                      selected.addAll(names);
+                      anchor = selected.lastOrNull;
+                    }),
                   ),
           ),
         ],

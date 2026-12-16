@@ -49,6 +49,23 @@ func masked(name string) string {
 	return string(r[:3]) + "****" + string(r[len(r)-4:])
 }
 
+// Some accounts expose their phone number or email as the default nickname.
+func safeNickname(name string) bool {
+	if strings.Contains(name, "@") || utf8.RuneCountInString(name) > 32 {
+		return false
+	}
+	digits := 0
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+		if unicode.IsDigit(r) {
+			digits++
+		}
+	}
+	return digits < 7
+}
+
 func (v *vault) accounts(client *app.Client) ([]accountView, error) {
 	data, err := client.MarshalSession()
 	if err != nil {

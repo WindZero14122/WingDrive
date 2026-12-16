@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wingdrive/core.dart';
@@ -9,6 +10,8 @@ import 'package:wingdrive/document.dart';
 import 'package:wingdrive/main.dart';
 
 class Fake extends Core {
+  int many = 0;
+  final listed = <(String, String)>[];
   List<Map> rules = [];
   bool multiple = false, second = false;
   final scan = Completer<bool>();
@@ -36,6 +39,24 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'space')
+      return family.isEmpty
+          ? {'nickname': '小翼', 'capacity': 2048, 'available': 1024}
+          : {'capacity': 4096};
+    if (op == 'list') {
+      listed.add((family, path));
+      if (many > 0)
+        return [
+          for (var i = 0; i < many; i++)
+            {
+              'ID': '$i',
+              'Name': 'file-${i.toString().padLeft(3, '0')}',
+              'Size': 10,
+              'Dir': false,
+              'Modified': '2026-12-15',
+            },
+        ];
+    }
     if (op == 'letters') return ['Z', 'Y'];
     if (op == 'mount') {
       mutation = {'Family': family, 'Path': path, 'Letter': options['ID']};
@@ -776,6 +797,105 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('最近访问'), findsNothing);
   });
+  testWidgets('profile shows masked account, nickname and full family quota', (
+    t,
+  ) async {
+    await boot(t);
+    await t.tap(find.text('切换账号'));
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('账号资料'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 500));
+    await t.pump(const Duration(milliseconds: 500));
+    expect(find.text('小翼'), findsOneWidget);
+    expect(find.text('已用 1.0 KB / 2.0 KB，剩余 1.0 KB'), findsOneWidget);
+    expect(find.text('已用 4.0 KB / 4.0 KB，剩余 0 B'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('130****0001'),
+      ),
+      findsOneWidget,
+    );
+  });
+  for (final grid in [false, true]) {
+    testWidgets('mouse marquee selects and clears visible tiles grid=$grid', (
+      t,
+    ) async {
+      await boot(t);
+      if (grid) {
+        await t.tap(find.byTooltip('网格视图'));
+        await t.pumpAndSettle();
+      }
+      final a = t.getCenter(find.text('工作资料')),
+          b = t.getCenter(find.text('notes.txt'));
+      await t.dragFrom(a, b - a, kind: PointerDeviceKind.mouse);
+      await t.pumpAndSettle();
+      expect(find.textContaining('已选 2 项'), findsOneWidget);
+      await t.tapAt(b + const Offset(0, 180), kind: PointerDeviceKind.mouse);
+      await t.pumpAndSettle();
+      expect(find.textContaining('已选 0 项'), findsOneWidget);
+      await t.tapAt(a, kind: PointerDeviceKind.mouse);
+      await t.pump(const Duration(milliseconds: 400));
+      await t.pumpAndSettle();
+      expect(find.textContaining('已选 1 项'), findsOneWidget);
+      await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await t.dragFrom(
+        b - const Offset(18, 0),
+        const Offset(36, 0),
+        kind: PointerDeviceKind.mouse,
+      );
+      await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await t.pumpAndSettle();
+      expect(find.textContaining('已选 2 项'), findsOneWidget);
+    });
+  }
+  testWidgets('marquee extends past viewport and keeps offscreen entries', (
+    t,
+  ) async {
+    final fake = Fake()..many = 90;
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    final view = find.ancestor(
+      of: find.text('file-000'),
+      matching: find.byType(ListView),
+    );
+    final drag = await t.startGesture(
+      t.getCenter(find.text('file-000')),
+      kind: PointerDeviceKind.mouse,
+    );
+    await drag.moveTo(t.getBottomLeft(view) + const Offset(150, -3));
+    await t.pump(const Duration(milliseconds: 640));
+    await drag.up();
+    await t.pumpAndSettle();
+    expect(find.text('file-000').hitTestable(), findsNothing);
+    expect(find.textContaining(RegExp('已选 [1-9][0-9] 项')), findsOneWidget);
+  });
+  for (final all in [false, true]) {
+    testWidgets(
+      'search from subfolder scopes roots and resolves identical IDs all=$all',
+      (t) async {
+        final fake = await boot(t);
+        await openFileByName(t, '工作资料');
+        fake.listed.clear();
+        await t.enterText(find.byType(TextField), 'inside');
+        await t.pumpAndSettle();
+        await t.tap(find.byTooltip('搜索范围'));
+        await t.pumpAndSettle();
+        await t.tap(find.text(all ? '所有云盘' : '当前云盘'));
+        await t.pump();
+        await t.pump(const Duration(milliseconds: 500));
+        await t.pump(const Duration(milliseconds: 500));
+        expect(fake.listed, contains(('', '.')));
+        expect(fake.listed.contains(('12', '家庭相册')), all);
+        final location = all ? '我们的家:/家庭相册' : '个人云:/工作资料';
+        await t.tap(find.text(location));
+        await t.pumpAndSettle();
+        expect(fake.listed.last, all ? ('12', '家庭相册') : ('', '工作资料'));
+        expect(find.textContaining('已选 1 项'), findsOneWidget);
+      },
+    );
+  }
   testWidgets('recursive result opens its parent and selects only that file', (
     t,
   ) async {

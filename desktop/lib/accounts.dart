@@ -1,6 +1,82 @@
 part of 'main.dart';
 
 extension Accounts on _DriveState {
+  Future<void> profile() async {
+    final account = accounts.first;
+    final usage = <String, (int, int)>{};
+    String nickname = '';
+    for (final id in spaces.keys) {
+      try {
+        final data = await core!.call('space', family: id) as Map;
+        if (!mounted) return;
+        if (id.isEmpty) nickname = (data['nickname'] as String? ?? '').trim();
+        final total = data['capacity'] as int? ?? 0;
+        if (total <= 0) continue;
+        final free = (data['available'] as int? ?? 0).clamp(0, total);
+        usage[id] = (total - free, total);
+        quota[id] = '可用 ${sizeText(free)} / ${sizeText(total)}';
+      } catch (_) {
+        if (!mounted) return;
+      }
+    }
+    if (!mounted) return;
+    final alias = account['Alias'] as String? ?? '';
+    final name = alias.isNotEmpty
+        ? alias
+        : nickname.isEmpty
+        ? '云盘账号'
+        : nickname;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: const Text('账号资料'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: CircleAvatar(child: Text(name.characters.first)),
+                title: Text(name, overflow: TextOverflow.ellipsis),
+                subtitle: Text(
+                  [
+                    if (nickname.isNotEmpty && nickname != name) nickname,
+                    account['Label'],
+                  ].join('\n'),
+                ),
+              ),
+              for (final s in spaces.entries) ...[
+                const SizedBox(height: 14),
+                Text(s.value),
+                const SizedBox(height: 6),
+                if (usage[s.key] case (final used, final total)) ...[
+                  LinearProgressIndicator(
+                    value: used / total,
+                    semanticsLabel: '${s.value}已用',
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '已用 ${sizeText(used)} / ${sizeText(total)}，剩余 ${sizeText(total - used)}',
+                  ),
+                ] else
+                  const Text('容量暂不可用'),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
   String accountName(Map a) =>
       (a['Alias'] ?? '').isEmpty ? a['Label'] : a['Alias'];
   Future<void> editAlias(Map account) async {
@@ -108,13 +184,13 @@ extension Accounts on _DriveState {
                         Navigator.pop(ctx, 'edit:${account['ID']}'),
                   ),
                   trailing: account['Current']
-                      ? Icon(
-                          Icons.check,
-                          color: Theme.of(ctx).colorScheme.primary,
+                      ? const Tooltip(
+                          message: '账号资料',
+                          child: Icon(Icons.info_outline),
                         )
                       : const Icon(Icons.chevron_right),
                   onTap: account['Current']
-                      ? null
+                      ? () => Navigator.pop(ctx, 'profile')
                       : () => Navigator.pop(ctx, account['ID']),
                 ),
               if (jobs.any(activeJob)) const Text('切换或添加账号前，请先暂停传输。'),
@@ -137,6 +213,7 @@ extension Accounts on _DriveState {
       ),
     );
     if (!mounted || id == null) return;
+    if (id == 'profile') return run('正在读取账号资料', profile);
     if (id.startsWith('edit:')) {
       await editAlias(accounts.firstWhere((a) => a['ID'] == id.substring(5)));
       return;
