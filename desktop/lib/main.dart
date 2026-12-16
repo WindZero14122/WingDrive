@@ -3,6 +3,7 @@ import 'package:flutter/gestures.dart'
     show PointerDeviceKind, DragStartBehavior;
 import 'package:file_selector/file_selector.dart';
 import 'core.dart';
+import 'preferences.dart';
 import 'document.dart';
 import 'pdf.dart';
 import 'dart:convert';
@@ -79,6 +80,7 @@ Future<void> main(List<String> args) async {
       ),
       home: Drive(
         native: true,
+        preferences: WindowPreferences.currentUser(),
         uploadPath: args.length == 2 && args.first == '--upload'
             ? args.last
             : null,
@@ -110,11 +112,13 @@ class Drive extends StatefulWidget {
     super.key,
     this.createCore = Core.new,
     this.native = false,
+    this.preferences,
     this.uploadPath,
     this.pickDirectory = getDirectoryPath,
   });
   final Future<String?> Function({String? confirmButtonText}) pickDirectory;
   final bool native;
+  final WindowPreferences? preferences;
   final String? uploadPath;
   final Core Function() createCore;
   @override
@@ -148,6 +152,9 @@ class _DriveState extends State<Drive> with WindowListener {
   final filesFocus = FocusNode();
   Timer? poll;
   List<Map> jobs = [];
+  String jobCursor = '';
+  final batchIssues = <String>{};
+  bool batchCompleted = false;
   final samplingClock = Stopwatch()..start();
   final samples = <String, (int, int, int)>{};
   bool transferView = false;
@@ -160,12 +167,50 @@ class _DriveState extends State<Drive> with WindowListener {
   String sortKey = 'Name';
   bool ascending = true, grid = false, dragging = false;
   double sizeWidth = 110;
+  bool notifications = true, rememberView = true;
+  bool savePreferences() {
+    try {
+      widget.preferences?.save(
+        notifications: notifications,
+        remember: rememberView,
+        grid: grid,
+        sort: sortKey,
+        ascending: ascending,
+        width: sizeWidth,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void saveView() {
+    if (rememberView && !savePreferences()) notice('无法保存视图设置');
+  }
+
   void update(VoidCallback fn) => setState(fn);
   @override
   void initState() {
     super.initState();
+    final prefs = widget.preferences?.load();
+    if (prefs != null) {
+      notifications = prefs.notifications;
+      rememberView = prefs.remember;
+      grid = prefs.grid;
+      ascending = prefs.ascending;
+      sortKey = prefs.sort;
+      sizeWidth = prefs.width;
+    }
     if (widget.native) {
       windowManager.addListener(this);
+      const MethodChannel('wingdrive/tray').setMethodCallHandler((call) async {
+        if (call.method == 'openTransfers' && mounted && signed) {
+          update(() {
+            transferView = true;
+            jobFilter = '全部';
+          });
+        }
+      });
     }
     login(restore: true);
   }
@@ -173,7 +218,10 @@ class _DriveState extends State<Drive> with WindowListener {
   @override
   void dispose() {
     stopWatching();
-    if (widget.native) windowManager.removeListener(this);
+    if (widget.native) {
+      windowManager.removeListener(this);
+      const MethodChannel('wingdrive/tray').setMethodCallHandler(null);
+    }
     poll?.cancel();
     filesFocus.dispose();
     query.dispose();
@@ -230,6 +278,9 @@ class _DriveState extends State<Drive> with WindowListener {
     scanStatus.clear();
     poll?.cancel();
     jobs = [];
+    jobCursor = '';
+    batchIssues.clear();
+    batchCompleted = false;
     samples.clear();
     transferView = false;
     jobFilter = '全部';
@@ -784,7 +835,10 @@ class _DriveState extends State<Drive> with WindowListener {
                           ...actionButtons(),
                         IconButton(
                           tooltip: grid ? '列表视图' : '网格视图',
-                          onPressed: () => setState(() => grid = !grid),
+                          onPressed: () {
+                            setState(() => grid = !grid);
+                            saveView();
+                          },
                           icon: Icon(
                             grid ? Icons.view_list_outlined : Icons.grid_view,
                           ),

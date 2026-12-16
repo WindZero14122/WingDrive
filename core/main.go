@@ -19,6 +19,8 @@ import (
 )
 
 type request struct {
+	Delta                           bool
+	Cursor                          string
 	TwoWay                          bool
 	scan                            context.Context
 	Page                            int

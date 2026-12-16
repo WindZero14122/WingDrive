@@ -250,7 +250,8 @@ extension Transfers on _DriveState {
     );
   }
 
-  void applyJobs(List result, {bool initial = false}) {
+  void applyJobs(List result, {bool initial = false, String cursor = ''}) {
+    jobCursor = cursor;
     final updated = result.cast<Map>();
     if (widget.native && jobs.any(activeJob) != updated.any(activeJob)) {
       unawaited(
@@ -276,22 +277,36 @@ extension Transfers on _DriveState {
       }
     });
     final previous = {for (final j in jobs) j['Key']: j['State']};
-    if (widget.native &&
-        !initial &&
-        !closing &&
-        jobs.any(activeJob) &&
-        !updated.any(activeJob) &&
-        updated.any(
-          (j) =>
-              previous[j['Key']] != j['State'] &&
-              const {'done', 'failed', 'conflict'}.contains(j['State']),
-        )) {
-      final failed = updated.any(needsAttention);
-      unawaited(
-        const MethodChannel(
-          'wingdrive/tray',
-        ).invokeMethod<void>(failed ? 'failed' : 'complete'),
-      );
+    if (!initial && !closing && notifications) {
+      final issues = <String>{};
+      for (final j in updated) {
+        final String key = j['Key'];
+        final changed = previous[key] != j['State'];
+        if (needsAttention(j) && (changed || batchIssues.contains(key)))
+          issues.add(key);
+        if (changed && j['State'] == 'done') batchCompleted = true;
+      }
+      batchIssues
+        ..clear()
+        ..addAll(issues);
+      if (widget.native &&
+          !updated.any(activeJob) &&
+          (batchIssues.isNotEmpty || batchCompleted) &&
+          !updated.any(
+            (j) => j['State'] == 'paused' && previous[j['Key']] != 'paused',
+          )) {
+        unawaited(
+          const MethodChannel('wingdrive/tray')
+              .invokeMethod<void>(
+                batchIssues.isNotEmpty ? 'failed' : 'complete',
+              )
+              .catchError((_) {}),
+        );
+      }
+    }
+    if (!updated.any(activeJob) || !notifications || closing) {
+      batchIssues.clear();
+      batchCompleted = false;
     }
     final finished = updated.where(
       (j) => j['State'] == 'done' && previous[j['Key']] != 'done' && !initial,
@@ -353,11 +368,49 @@ extension Transfers on _DriveState {
       if (!jobs.any(activeJob)) return;
     }
     try {
-      final result = await c.call('jobs');
-      if (mounted && core == c) applyJobs(result, initial: initial);
+      final result = await c.call(
+        'jobs',
+        options: {'Delta': true, 'Cursor': jobCursor},
+      );
+      if (!mounted || core != c) return;
+      if (result is List) {
+        applyJobs(result, initial: initial);
+        return;
+      }
+      final String cursor = result['Cursor'];
+      if (result['Full'] != null) {
+        applyJobs(result['Full'], initial: initial, cursor: cursor);
+        return;
+      }
+      if (jobCursor.isEmpty || result['Count'] != jobs.length)
+        throw '传输列表已变化，正在重新读取';
+      final changes = result['Changes'] as List? ?? [];
+      if (changes.isEmpty) {
+        if (cursor != jobCursor) throw '传输进度已变化，正在重新读取';
+        final now = samplingClock.elapsedMilliseconds;
+        var redraw = jobError != null;
+        samples.updateAll((key, sample) {
+          if (now - sample.$1 < 500) return sample;
+          if (sample.$3 != 0) redraw = true;
+          return (now, sample.$2, 0);
+        });
+        if (redraw) update(() => jobError = null);
+        return;
+      }
+      final next = List<Map>.of(jobs);
+      for (final change in changes) {
+        final int i = change['Index'];
+        final Map item = change['Item'];
+        if (i < 0 || i >= next.length || next[i]['Key'] != item['Key'])
+          throw '传输列表已变化，正在重新读取';
+        next[i] = item;
+      }
+      applyJobs(next, cursor: cursor);
     } catch (e) {
-      if (mounted && core == c)
+      if (mounted && core == c) {
+        jobCursor = '';
         update(() => jobError = e is String ? e : '无法读取传输记录');
+      }
     }
   }
 

@@ -68,8 +68,11 @@ bool FlutterWindow::OnCreate() {
       &flutter::StandardMethodCodec::GetInstance());
   tray.SetMethodCallHandler([this](const auto& call, auto result) {
     if (call.method_name() == "complete" || call.method_name() == "failed") {
-      if (!IsWindowVisible(GetHandle())) {
+      if (!IsWindowVisible(GetHandle()) || IsIconic(GetHandle())) {
         auto data = TrayData(GetHandle());
+        if (IsWindowVisible(GetHandle()) && !temporary_icon_) {
+          temporary_icon_ = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+        }
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = call.method_name() == "failed" ? NIIF_WARNING : NIIF_INFO;
         wcscpy_s(data.szInfoTitle, L"WingDrive");
@@ -82,7 +85,8 @@ bool FlutterWindow::OnCreate() {
     }
     if (call.method_name() != "hide") { result->NotImplemented(); return; }
     auto data = TrayData(GetHandle());
-    if (Shell_NotifyIconW(NIM_ADD, &data)) {
+    if (temporary_icon_ || Shell_NotifyIconW(NIM_ADD, &data)) {
+      temporary_icon_ = false;
       ShowWindow(GetHandle(), SW_HIDE);
     } else {
       ShowWindow(GetHandle(), SW_MINIMIZE);
@@ -116,6 +120,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   static const UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+  if (temporary_icon_ && message == WM_SIZE && wparam != SIZE_MINIMIZED) {
+    auto data = TrayData(hwnd);
+    Shell_NotifyIconW(NIM_DELETE, &data);
+    temporary_icon_ = false;
+  }
   if (message == WM_COPYDATA) {
     auto packet = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
     if (!packet || packet->dwData != integration::upload_id || !packet->lpData ||
@@ -133,9 +142,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         lparam != WM_RBUTTONUP && lparam != NIN_BALLOONUSERCLICK) return 0;
     auto data = TrayData(hwnd);
     Shell_NotifyIconW(NIM_DELETE, &data);
+    temporary_icon_ = false;
     if (message != WM_DESTROY) {
       if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
-      if (message == kTrayMessage) SetForegroundWindow(hwnd);
+      if (message == kTrayMessage) {
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        // WM_COPYDATA uses wparam 0 to bring forward an upload request.
+        if (wparam == data.uID && flutter_controller_) {
+          flutter::MethodChannel<flutter::EncodableValue> tray(
+              flutter_controller_->engine()->messenger(), "wingdrive/tray",
+              &flutter::StandardMethodCodec::GetInstance());
+          tray.InvokeMethod("openTransfers", nullptr);
+        }
+      }
       return 0;
     }
   }

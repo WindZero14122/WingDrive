@@ -155,6 +155,7 @@ extension WindowsIntegration on _DriveState {
     };
     if (!mounted) return;
     String? saving;
+    String? preferenceError;
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -189,6 +190,40 @@ extension WindowsIntegration on _DriveState {
                           },
                   ),
                 const Text('仅对当前 Windows 用户生效。移动或删除程序前，请先关闭这两项。'),
+                const Divider(),
+                for (final isNotice in [true, false])
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(isNotice ? '后台传输通知' : '记住文件视图'),
+                    subtitle: Text(
+                      isNotice ? '最小化或收起到托盘时，提醒完成和异常' : '保留列表或网格、排序和大小列宽',
+                    ),
+                    value: isNotice ? notifications : rememberView,
+                    onChanged: widget.preferences == null
+                        ? null
+                        : (value) => redraw(() {
+                            final old = isNotice ? notifications : rememberView;
+                            if (isNotice) {
+                              notifications = value;
+                            } else {
+                              rememberView = value;
+                            }
+                            preferenceError = null;
+                            if (!savePreferences()) {
+                              if (isNotice) {
+                                notifications = old;
+                              } else {
+                                rememberView = old;
+                              }
+                              preferenceError = '保存失败，请检查本机存储权限';
+                            }
+                          }),
+                  ),
+                if (preferenceError != null)
+                  Text(
+                    preferenceError!,
+                    style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                  ),
                 const Divider(),
                 ListTile(
                   contentPadding: EdgeInsets.zero,

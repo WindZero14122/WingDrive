@@ -51,10 +51,13 @@ extension Explorer on _DriveState {
     }
 
     Widget heading(String key, String label) => InkWell(
-      onTap: () => update(() {
-        ascending = key != sortKey || !ascending;
-        sortKey = key;
-      }),
+      onTap: () {
+        update(() {
+          ascending = key != sortKey || !ascending;
+          sortKey = key;
+        });
+        saveView();
+      },
       child: Row(
         children: [
           Text(label),
@@ -239,6 +242,7 @@ extension Explorer on _DriveState {
                       cursor: SystemMouseCursors.resizeColumn,
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
+                        onHorizontalDragEnd: (_) => saveView(),
                         onHorizontalDragUpdate: (d) => update(
                           () => sizeWidth = (sizeWidth - d.delta.dx).clamp(
                             80,

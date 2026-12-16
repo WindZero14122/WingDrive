@@ -51,6 +51,8 @@ type transfer struct {
 	cancel     context.CancelFunc
 }
 type transferQueue struct {
+	cursor      string
+	previous    []transferView
 	store       *queueStore
 	legacyData  []byte
 	backups     []*backupRule
@@ -223,16 +225,7 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 			return nil, err
 		}
 	}
-	views := make([]transferView, 0, len(q.items))
-	for _, t := range q.items {
-		v := t.transferView
-		v.CanOpen = v.canOpen()
-		if t.Upload && t.State == "running" {
-			v.Done = min(t.Size, t.Done+t.sent)
-		}
-		views = append(views, v)
-	}
-	return views, nil
+	return q.jobReply(r), nil
 }
 func (q *transferQueue) enqueue(specs []transferSpec) error {
 	return q.enqueueFor(specs, "")

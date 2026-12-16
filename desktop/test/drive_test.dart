@@ -39,6 +39,8 @@ class Fake extends Core {
     void Function(String)? onCode,
   }) async {
     ops.add(op);
+    if (op == 'updateInfo')
+      return {'Version': '0.6.1+20', 'Enabled': true, 'Online': false};
     if (op == 'space')
       return family.isEmpty
           ? {'nickname': '小翼', 'capacity': 2048, 'available': 1024}
