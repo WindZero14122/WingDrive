@@ -613,7 +613,7 @@ class _DriveState extends State<Drive> with WindowListener {
                   ...places(wide),
                   ListTile(
                     leading: const Icon(Icons.backup_outlined),
-                    title: const Text('自动备份'),
+                    title: const Text('备份与同步'),
                     enabled: !busy,
                     onTap: () {
                       if (!wide) Navigator.pop(context);

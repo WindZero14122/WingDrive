@@ -24,6 +24,7 @@ type folderSource interface {
 
 // Plan before mutating the queue. A leaf represents a file or an empty directory.
 type folderPlan struct {
+	digests   map[string]string
 	tasks     []transferSpec
 	remaining int
 }
@@ -161,6 +162,9 @@ func (p *folderPlan) download(ctx context.Context, d folderSource, t transferSpe
 		if child.Dir {
 			err = p.download(ctx, d, child, depth+1)
 		} else {
+			if p.digests != nil {
+				p.digests[child.Local] = strings.ToLower(contentMD5(obj))
+			}
 			err = p.add(child)
 		}
 		if err != nil {

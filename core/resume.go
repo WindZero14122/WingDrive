@@ -26,6 +26,11 @@ func (q *transferQueue) download(ctx context.Context, d *drive.FS, t *transfer) 
 		return err
 	}
 	digest := contentMD5(e)
+	if t.TwoWay {
+		q.mu.Lock()
+		t.SyncDigest = strings.ToLower(digest)
+		q.mu.Unlock()
+	}
 	return resumeFile(ctx, t, digest, func(offset int64) (io.ReadCloser, error) {
 		src, err := d.OpenRange(ctx, e, offset)
 		if err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,10 +17,12 @@ var errBackupRoot = errors.New("backup root changed")
 var errBackupRule = errors.New("invalid backup rule")
 
 type backupView struct {
+	TwoWay                  bool
 	ID, Local, Family, Path string
 	Paused                  bool
 }
 type backupRule struct {
+	Common map[string]string `json:",omitempty"`
 	backupView
 	Identity string
 	Files    map[string][2]int64
@@ -45,6 +48,12 @@ func (q *transferQueue) configureBackup(r request) ([]backupView, error) {
 			return nil, errBackupRoot
 		}
 		for _, b := range next {
+			if b.TwoWay || r.TwoWay {
+				a, c := path.Join(b.Path, filepath.Base(b.Local)), path.Join(r.Path, filepath.Base(local))
+				if within(b.Local, local) || within(local, b.Local) || b.Family == r.Family && (within(a, c) || within(c, a)) {
+					return nil, errBackupRule
+				}
+			}
 			if strings.EqualFold(b.Local, local) && b.Family == r.Family && b.Path == r.Path {
 				return nil, errBackupRule
 			}
@@ -55,7 +64,7 @@ func (q *transferQueue) configureBackup(r request) ([]backupView, error) {
 		}
 		var token [16]byte
 		rand.Read(token[:])
-		next = append(next, &backupRule{backupView: backupView{ID: hex.EncodeToString(token[:]), Local: local, Family: r.Family, Path: r.Path}, Identity: identity, Files: map[string][2]int64{}})
+		next = append(next, &backupRule{backupView: backupView{ID: hex.EncodeToString(token[:]), Local: local, Family: r.Family, Path: r.Path, TwoWay: r.TwoWay}, Identity: identity, Files: map[string][2]int64{}})
 	default:
 		i := slices.IndexFunc(next, func(b *backupRule) bool { return b.ID == r.ID })
 		if i < 0 {
@@ -101,6 +110,15 @@ func (q *transferQueue) markBackup(t *transfer) {
 	if b := q.rule(t.BackupID); b != nil && t.State == "done" {
 		rel, err := filepath.Rel(b.Local, t.Local)
 		if err == nil && filepath.IsLocal(rel) {
+			if b.TwoWay {
+				if t.SyncDigest != "" && t.NewName == "" && (t.Upload || filepath.Base(t.Local) == path.Base(t.Path)) {
+					if b.Common == nil {
+						b.Common = map[string]string{}
+					}
+					b.Common[rel] = t.SyncDigest
+				}
+				return
+			}
 			b.Files[rel] = [2]int64{t.Size, t.Modified}
 		}
 	}
@@ -110,7 +128,7 @@ func (q *transferQueue) scanBackup(ctx context.Context, id string) (int, error) 
 	q.mu.Lock()
 	b := q.rule(id)
 	q.mu.Unlock()
-	if b == nil || b.Paused {
+	if b == nil || b.Paused || b.TwoWay {
 		return 0, errBackupRule
 	}
 	if identity, err := backupIdentity(b.Local); err != nil || identity != b.Identity {

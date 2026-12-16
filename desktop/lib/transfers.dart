@@ -368,7 +368,11 @@ extension Transfers on _DriveState {
       context: context,
       builder: (ctx) => AlertDialog(
         scrollable: true,
-        title: const Text('目标已有同名文件'),
+        title: Text(
+          job['TwoWay'] == true
+              ? (job['Upload'] ? '同步冲突 · 本地到云端' : '同步冲突 · 云端到本地')
+              : '目标已有同名文件',
+        ),
         content: SizedBox(
           width: 390,
           child: Column(
@@ -378,6 +382,10 @@ extension Transfers on _DriveState {
               SelectableText(target),
               const SizedBox(height: 12),
               for (final option in [
+                if (job['TwoWay'] == true &&
+                    job['NewName'] == null &&
+                    (job['Upload'] || job['Done'] == 0))
+                  ('reverseSync', Icons.swap_vert, '切换传输方向', '重新检查另一端，覆盖前仍需确认'),
                 ('keepBoth', Icons.file_copy_outlined, '保留两份', '自动为传入文件添加编号'),
                 ('skip', Icons.skip_next_outlined, '跳过', '保留原文件，结束本次任务'),
                 ('replace', Icons.find_replace, '覆盖', '使用传入文件替换原文件'),

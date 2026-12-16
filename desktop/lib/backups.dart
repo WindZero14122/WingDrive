@@ -54,7 +54,7 @@ extension Backups on _DriveState {
     final now = DateTime.now();
     for (final entry in scanDue.entries) {
       if (entry.value.isAfter(now)) continue;
-      await run('正在扫描备份文件夹', () => scanOne(entry.key));
+      await run('正在扫描文件夹', () => scanOne(entry.key));
       return;
     }
   }
@@ -64,14 +64,14 @@ extension Backups on _DriveState {
     try {
       final count = await core!.call('scanBackup', options: {'ID': id}) as int;
       if (!mounted) return;
-      final text = count == 0 ? '没有新增备份任务' : '已添加 $count 项备份';
+      final text = count == 0 ? '没有新增任务' : '已添加 $count 项传输';
       scanStatus[id] = '${TimeOfDay.now().format(context)}  $text';
       if (count > 0) applyJobs(await core!.call('jobs'));
       if (mounted && (manual || count > 0)) notice(text);
     } catch (e) {
       if (!mounted) return;
       final text = e is String ? e : '请检查本地文件夹';
-      if (manual || scanStatus[id] != text) notice('备份扫描失败：$text');
+      if (manual || scanStatus[id] != text) notice('文件夹扫描失败：$text');
       scanStatus[id] = text;
     }
   }
@@ -87,7 +87,7 @@ extension Backups on _DriveState {
     final result = await showDialog<(String, Map?)>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('自动备份'),
+        title: const Text('备份与同步'),
         scrollable: true,
         content: SizedBox(
           width: 490,
@@ -95,8 +95,12 @@ extension Backups on _DriveState {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (saved.isEmpty) const Text('还没有备份文件夹'),
+              if (saved.isEmpty) const Text('还没有关联的文件夹'),
               for (final rule in saved) ...[
+                Text(
+                  rule['TwoWay'] == true ? '双向同步' : '单向备份',
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.primary),
+                ),
                 Text(rule['Local'], style: Theme.of(ctx).textTheme.titleSmall),
                 Text(backupTarget(rule)),
                 Row(
@@ -170,15 +174,61 @@ extension Backups on _DriveState {
         'Family': target.$1,
         'Path': target.$2,
       });
-      if (!await confirmBackup(
-            '启用自动备份？',
-            '$local\n→ $dest\n\n首次上传全部内容，之后上传新增和修改的文件。同名时等待处理，不同步删除。',
-            '启用备份',
-          ) ||
-          !mounted)
-        return;
+      var sync = false;
+      final mode = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, rebuild) => AlertDialog(
+            scrollable: true,
+            title: Text('关联文件夹 · ${accountName(accounts.first)}'),
+            content: SizedBox(
+              width: 400,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SegmentedButton<bool>(
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(value: false, label: Text('单向备份')),
+                      ButtonSegment(value: true, label: Text('双向同步')),
+                    ],
+                    selected: {sync},
+                    onSelectionChanged: (v) => rebuild(() => sync = v.single),
+                  ),
+                  const SizedBox(height: 16),
+                  SelectableText(local),
+                  Icon(
+                    sync ? Icons.swap_vert : Icons.arrow_downward,
+                    color: Theme.of(ctx).colorScheme.primary,
+                  ),
+                  SelectableText(dest),
+                  const Divider(height: 28),
+                  Text(
+                    sync
+                        ? '两边独有的文件会复制到另一边，单侧删除会被补回。同名内容不一致时等待确认。请仅关联可信目录。'
+                        : '首次上传全部内容，之后上传新增和修改的文件。同名时等待处理，不同步删除。',
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, sync),
+                child: Text(sync ? '启用同步' : '启用备份'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted || mode == null) return;
       final list = await core!.call(
         op,
+        options: {'TwoWay': mode},
         local: local,
         family: target.$1,
         path: target.$2,
@@ -187,7 +237,7 @@ extension Backups on _DriveState {
     } else {
       if (op == 'removeBackup' &&
           (!await confirmBackup(
-                '移除备份规则？',
+                '移除文件夹规则？',
                 "${rule!['Local']}\n\n将清除这条规则的备份记录，保留本地和云端文件。",
                 '移除',
               ) ||

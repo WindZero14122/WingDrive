@@ -31,6 +31,7 @@ type transferSpec struct {
 	Size                    int64
 }
 type transferView struct {
+	TwoWay  bool   `json:",omitempty"`
 	CanOpen bool   `json:",omitempty"`
 	NewName string `json:",omitempty"`
 	transferSpec
@@ -38,6 +39,7 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
+	SyncDigest                   string `json:",omitempty"`
 	BackupFolder, BackupIdentity string `json:",omitempty"`
 	BackupID                     string `json:",omitempty"`
 	observed, replace            fs.FileInfo
@@ -186,7 +188,23 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 		q.mu.Lock()
 		clear(q.credentials)
 		q.credentials = data
+		b := q.rule(r.ID)
 		q.mu.Unlock()
+		if b != nil && b.TwoWay {
+			if b.Paused {
+				return nil, errBackupRule
+			}
+			ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+			defer cancel()
+			d := s.client.Personal()
+			if b.Family != "" {
+				d, err = s.client.Family(ctx, b.Family)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return q.scanSync(ctx, b, d)
+		}
 		return q.scanBackup(parent, r.ID)
 	}
 	if r.Op == "enqueue" {
@@ -250,6 +268,7 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 		t := &transfer{BackupID: backup, transferView: transferView{transferSpec: spec, State: "queued"}}
 		if b := q.rule(backup); b != nil {
 			t.BackupFolder, t.BackupIdentity = b.Local, b.Identity
+			t.TwoWay = b.TwoWay
 		}
 		if t.Upload {
 			info, err := os.Lstat(t.Local)
@@ -337,6 +356,8 @@ func (q *transferQueue) command(r request) error {
 			return nil
 		}
 		switch r.Op {
+		case "reverseSync":
+			return q.reverseSync(t)
 		case "skip", "keepBoth", "replace":
 			return q.resolve(t, r.Op)
 		case "pause":
@@ -531,6 +552,14 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	}
 	if entry.Size() != t.Size || t.Checkpoint.MD5 != "" && contentMD5(entry) != "" && !strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry)) {
 		return errIntegrity
+	}
+	if t.TwoWay {
+		q.mu.Lock()
+		t.SyncDigest = strings.ToLower(contentMD5(entry))
+		if t.SyncDigest == "" {
+			t.SyncDigest = strings.ToLower(t.Checkpoint.MD5)
+		}
+		q.mu.Unlock()
 	}
 	return nil
 }

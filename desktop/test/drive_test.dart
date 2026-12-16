@@ -38,6 +38,7 @@ class Fake extends Core {
     ops.add(op);
     if (op == 'backups') return rules;
     if (op == 'addBackup') {
+      mutation = options;
       rules = [
         {
           'ID': 'test',
@@ -122,6 +123,18 @@ class Fake extends Core {
       return tasks;
     }
     if (op == 'jobs') return tasks.toList();
+    if (op == 'reverseSync') {
+      mutation = options;
+      tasks[0] = {
+        ...tasks.single,
+        'Upload': false,
+        'Path': 'docs/photo.png',
+        'Key': 'reversed',
+      };
+      return [
+        for (final j in tasks) {...j, 'Upload': false, 'State': 'queued'},
+      ];
+    }
     if (const {'keepBoth', 'skip', 'replace'}.contains(op)) {
       mutation = options;
       return [
@@ -227,20 +240,25 @@ void main() {
       await t.pump();
     }
 
-    await press(find.text('自动备份'));
+    await press(find.text('备份与同步'));
     await press(find.text('添加文件夹'));
     await press(find.text('备份到此处'));
     expect(fake.rules, isEmpty);
     expect(find.textContaining('个人云:/资料'), findsOneWidget);
+    await press(find.text('双向同步'));
+    expect(find.text('启用同步'), findsOneWidget);
+    expect(find.textContaining('单侧删除会被补回'), findsOneWidget);
+    await press(find.text('单向备份'));
     await press(find.text('启用备份'));
+    expect(fake.mutation?['TwoWay'], false);
     await t.pump(const Duration(seconds: 1));
     expect(fake.ops.where((op) => op == 'scanBackup'), hasLength(1));
-    await press(find.text('自动备份'));
+    await press(find.text('备份与同步'));
     await press(find.byTooltip('暂停备份'));
     expect(fake.rules.single['Paused'], true);
     await t.pump(const Duration(minutes: 6));
     expect(fake.ops.where((op) => op == 'scanBackup'), hasLength(1));
-    await press(find.text('自动备份'));
+    await press(find.text('备份与同步'));
     await press(find.byTooltip('移除规则'));
     await press(find.text('移除'));
     expect(fake.rules, isEmpty);
@@ -308,6 +326,7 @@ void main() {
     }, skip: !Platform.isWindows);
   }
   for (final choice in {
+    '切换传输方向': 'reverseSync',
     '保留两份': 'keepBoth',
     '跳过': 'skip',
     '覆盖': 'replace',
@@ -318,6 +337,7 @@ void main() {
       final fake = Fake();
       fake.tasks.add({
         'Key': 'abc',
+        'TwoWay': choice.value == 'reverseSync',
         'Upload': true,
         'Family': '',
         'Local': r'C:\source\photo.png',
@@ -336,6 +356,8 @@ void main() {
       await tap('传输中心');
       await tap('待处理');
       await tap('处理');
+      if (choice.value == 'reverseSync')
+        expect(find.text('同步冲突 · 本地到云端'), findsOneWidget);
       expect(find.byType(SelectableText), findsOneWidget);
       await tap('稍后处理');
       expect(fake.ops, isNot(contains(choice.value)));
@@ -349,8 +371,26 @@ void main() {
         await tap('确认覆盖');
       }
       expect(fake.ops.where((v) => v == choice.value), hasLength(1));
+      if (choice.value == 'reverseSync')
+        expect(fake.ops, isNot(contains('replace')));
       expect(fake.mutation, {'ID': 'abc'});
-      expect(find.text('处理'), findsNothing);
+      if (choice.value == 'reverseSync') {
+        await t.pump(const Duration(milliseconds: 650));
+        await t.pumpAndSettle();
+        await tap('处理');
+        expect(find.text('同步冲突 · 云端到本地'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text(r'C:\source\photo.png'),
+          ),
+          findsOneWidget,
+        );
+        await tap('稍后处理');
+        expect(fake.ops, isNot(contains('replace')));
+      } else {
+        expect(find.text('处理'), findsNothing);
+      }
     });
   }
   testWidgets(
