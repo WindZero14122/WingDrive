@@ -31,12 +31,15 @@ type transferSpec struct {
 	Size                    int64
 }
 type transferView struct {
+	NewName string `json:",omitempty"`
 	transferSpec
 	Key, State, Error string
 	Done              int64
 }
 type transfer struct {
-	sent int64
+	observed, replace fs.FileInfo
+	KeepBoth          bool `json:",omitempty"`
+	sent              int64
 	transferView
 	Checkpoint app.UploadCheckpoint
 	Modified   int64
@@ -86,10 +89,10 @@ func (q *transferQueue) load() error {
 		if t == nil || !validToken(t.Key) || !filepath.IsAbs(t.Local) {
 			return errQueue
 		}
-		if t.State != "done" && t.State != "failed" {
+		if !t.finished() && t.State != "failed" {
 			t.State = "paused"
 		}
-		if !t.Upload && !t.Dir && t.State != "done" {
+		if !t.Upload && !t.Dir && !t.finished() {
 			t.Done = 0
 			if localParents(t, false) != nil {
 				continue
@@ -128,7 +131,7 @@ func (q *transferQueue) logout() error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, t := range q.items {
-		if t.State != "done" {
+		if !t.finished() {
 			return errRunning
 		}
 	}
@@ -231,10 +234,10 @@ func (q *transferQueue) enqueue(specs []transferSpec) error {
 			return fs.ErrInvalid
 		}
 		for _, old := range next {
-			if old.State == "done" || old.Upload != t.Upload {
+			if old.finished() || old.Upload != t.Upload {
 				continue
 			}
-			if !t.Upload && strings.EqualFold(old.Local, t.Local) || t.Upload && old.Family == t.Family && old.Path == t.Path && strings.EqualFold(filepath.Base(old.Local), filepath.Base(t.Local)) {
+			if !t.Upload && strings.EqualFold(old.Local, t.Local) || t.Upload && old.Family == t.Family && old.Path == t.Path && strings.EqualFold(old.targetName(), t.targetName()) {
 				return errDuplicate
 			}
 		}
@@ -273,6 +276,7 @@ func (q *transferQueue) command(r request) error {
 					t.State = "pausing"
 					t.cancel()
 				} else if t.State == "queued" {
+					t.replace = nil
 					t.State = "paused"
 				}
 			} else if t.State == "paused" {
@@ -283,7 +287,7 @@ func (q *transferQueue) command(r request) error {
 	case "enqueue":
 		return q.enqueue(r.Tasks)
 	case "clearDone":
-		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool { return t.State == "done" })
+		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool { return t.finished() })
 		return q.save()
 	}
 	for i, t := range q.items {
@@ -299,8 +303,11 @@ func (q *transferQueue) command(r request) error {
 			return nil
 		}
 		switch r.Op {
+		case "skip", "keepBoth", "replace":
+			return q.resolve(t, r.Op)
 		case "pause":
 			if t.State == "queued" {
+				t.replace = nil
 				t.State = "paused"
 			}
 		case "resume", "restart":
@@ -319,7 +326,7 @@ func (q *transferQueue) command(r request) error {
 			t.State = "queued"
 			t.Error = ""
 		case "discard":
-			if !t.Upload && t.State != "done" {
+			if !t.Upload && !t.finished() {
 				if err := removePart(t); err != nil {
 					return err
 				}
@@ -398,6 +405,9 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	if err == nil {
 		err = q.prepareFolder(ctx, d, t)
 	}
+	if err == nil && !t.Dir && t.KeepBoth {
+		err = q.chooseName(ctx, d, t)
+	}
 	if err == nil && !t.Dir {
 		if t.Upload {
 			err = q.upload(ctx, d, t)
@@ -409,6 +419,8 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	defer q.mu.Unlock()
 	t.cancel()
 	t.cancel = nil
+	t.replace = nil
+	var conflict *collision
 	switch {
 	case err == nil:
 		t.State = "done"
@@ -416,6 +428,9 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		t.Checkpoint = app.UploadCheckpoint{}
 	case t.State == "pausing":
 		t.State = "paused"
+	case errors.As(err, &conflict):
+		t.State = "conflict"
+		t.observed = conflict.info
 	default:
 		t.State = "failed"
 		t.Error = transferMessage(err)
@@ -451,12 +466,12 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	if !info.Mode().IsRegular() || info.Size() != t.Size || info.ModTime().UnixNano() != t.Modified {
 		return app.ErrSourceChanged
 	}
-	dest := path.Join(t.Path, filepath.Base(t.Local))
-	if _, err = d.StatContext(ctx, dest); err == nil {
-		return fs.ErrExist
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	dest := path.Join(t.Path, t.targetName())
+	check := func() error { return t.checkTarget(d.StatContext(ctx, dest)) }
+	if err := check(); err != nil {
 		return err
 	}
+	ctx = app.BeforeUploadCommit(ctx, check)
 	ctx = app.TrackUpload(ctx, t.Checkpoint, func(cp app.UploadCheckpoint) error {
 		q.mu.Lock()
 		defer q.mu.Unlock()
@@ -468,11 +483,11 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	ctx = app.WrapUploadBody(ctx, func(r io.Reader) io.Reader {
 		return pacedReader{ctx, &q.up, r, func(n int) { q.mu.Lock(); t.sent += int64(n); q.mu.Unlock() }}
 	})
-	entry, err := d.PutFile(ctx, dest, t.Local, drive.PutOptions{Exclusive: true})
+	entry, err := d.PutFile(ctx, dest, t.Local, drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil})
 	if err != nil {
 		return err
 	}
-	if entry.Size() != t.Size {
+	if entry.Size() != t.Size || t.Checkpoint.MD5 != "" && contentMD5(entry) != "" && !strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry)) {
 		return errIntegrity
 	}
 	return nil

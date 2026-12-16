@@ -173,7 +173,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		return nil, fs.ErrPermission
 	}
 	switch r.Op {
-	case "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits":
+	case "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits", "keepBoth", "skip", "replace":
 		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {

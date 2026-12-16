@@ -29,6 +29,13 @@ class Fake extends Core {
       return tasks;
     }
     if (op == 'jobs') return tasks.toList();
+    if (const {'keepBoth', 'skip', 'replace'}.contains(op)) {
+      mutation = options;
+      return [
+        for (final j in tasks)
+          {...j, 'State': op == 'skip' ? 'skipped' : 'done'},
+      ];
+    }
     if (const {
       'pause',
       'resume',
@@ -104,6 +111,52 @@ class Fake extends Core {
 }
 
 void main() {
+  for (final choice in {
+    '保留两份': 'keepBoth',
+    '跳过': 'skip',
+    '覆盖': 'replace',
+  }.entries) {
+    testWidgets('resolve conflict ${choice.value} only after user choice', (
+      t,
+    ) async {
+      final fake = Fake();
+      fake.tasks.add({
+        'Key': 'abc',
+        'Upload': true,
+        'Family': '',
+        'Local': r'C:\source\photo.png',
+        'Path': 'docs',
+        'Size': 12,
+        'Done': 0,
+        'State': 'conflict',
+      });
+      await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+      await t.pumpAndSettle();
+      Future<void> tap(String text) async {
+        await t.tap(find.text(text).first);
+        await t.pumpAndSettle();
+      }
+
+      await tap('传输中心');
+      await tap('待处理');
+      await tap('处理');
+      expect(find.byType(SelectableText), findsOneWidget);
+      await tap('稍后处理');
+      expect(fake.ops, isNot(contains(choice.value)));
+      await tap('处理');
+      await tap(choice.key);
+      if (choice.value == 'replace') {
+        expect(fake.ops, isNot(contains('replace')));
+        await tap('取消');
+        await tap('处理');
+        await tap('覆盖');
+        await tap('确认覆盖');
+      }
+      expect(fake.ops.where((v) => v == choice.value), hasLength(1));
+      expect(fake.mutation, {'ID': 'abc'});
+      expect(find.text('处理'), findsNothing);
+    });
+  }
   testWidgets(
     'folder upload menu and mixed selection download retain directory IDs',
     (t) async {

@@ -51,6 +51,11 @@ type UploadCheckpoint struct {
 }
 type uploadKey struct{}
 type bodyKey struct{}
+type commitCheckKey struct{}
+
+func BeforeUploadCommit(ctx context.Context, check func() error) context.Context {
+	return context.WithValue(ctx, commitCheckKey{}, check)
+}
 
 func WrapUploadBody(ctx context.Context, wrap func(io.Reader) io.Reader) context.Context {
 	return context.WithValue(ctx, bodyKey{}, wrap)
@@ -382,6 +387,11 @@ type uploadResult struct {
 func (r *uploadResult) GetCode() string { return r.Code }
 
 func (u *uploader) commitUpload(source pkg.Source, uploadID string, uploaded bool) error {
+	if check, ok := u.ctx.Value(commitCheckKey{}).(func() error); ok {
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	params := url.Values{"uploadFileId": {uploadID}}
 	if uploaded {
 		params.Set("fileMd5", source.MD5())

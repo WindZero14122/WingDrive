@@ -6,10 +6,14 @@ const jobLabels = {
   'paused': '已暂停',
   'pausing': '正在暂停',
   'failed': '失败',
+  'conflict': '同名文件待处理',
+  'skipped': '已跳过',
   'done': '已完成',
 };
 bool activeJob(Map j) =>
     const {'queued', 'running', 'pausing'}.contains(j['State']);
+bool finishedJob(Map j) => const {'done', 'skipped'}.contains(j['State']);
+bool needsAttention(Map j) => const {'failed', 'conflict'}.contains(j['State']);
 
 extension Transfers on _DriveState {
   Future<void> transferSettings() async {
@@ -277,9 +281,9 @@ extension Transfers on _DriveState {
         updated.any(
           (j) =>
               previous[j['Key']] != j['State'] &&
-              const {'done', 'failed'}.contains(j['State']),
+              const {'done', 'failed', 'conflict'}.contains(j['State']),
         )) {
-      final failed = updated.any((j) => j['State'] == 'failed');
+      final failed = updated.any(needsAttention);
       unawaited(
         const MethodChannel(
           'wingdrive/tray',
@@ -296,6 +300,30 @@ extension Transfers on _DriveState {
         if ((j['Base'] ?? '') != '')
           pendingRefresh.add((j['Family'] as String, j['Base'] as String));
       }
+    }
+    final conflicts = updated
+        .where(
+          (j) => j['State'] == 'conflict' && previous[j['Key']] != 'conflict',
+        )
+        .length;
+    if (!initial && !transferView && conflicts > 0) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('$conflicts 个同名文件待处理'),
+            action: SnackBarAction(
+              label: '查看',
+              onPressed: () {
+                if (mounted)
+                  update(() {
+                    transferView = true;
+                    jobFilter = '待处理';
+                  });
+              },
+            ),
+          ),
+        );
     }
     update(() {
       jobs = updated;
@@ -330,14 +358,86 @@ extension Transfers on _DriveState {
     }
   }
 
+  Future<void> resolveConflict(Map job) async {
+    final local = job['Local'] as String;
+    final name = job['NewName'] ?? local.split(RegExp(r'[/\\]')).last;
+    final target = job['Upload']
+        ? '${spaces[job['Family']] ?? '家庭云'}:/${child(job['Path'], name)}'
+        : local;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: const Text('目标已有同名文件'),
+        content: SizedBox(
+          width: 390,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SelectableText(target),
+              const SizedBox(height: 12),
+              for (final option in [
+                ('keepBoth', Icons.file_copy_outlined, '保留两份', '自动为传入文件添加编号'),
+                ('skip', Icons.skip_next_outlined, '跳过', '保留原文件，结束本次任务'),
+                ('replace', Icons.find_replace, '覆盖', '使用传入文件替换原文件'),
+              ])
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(option.$2),
+                  title: Text(option.$3),
+                  subtitle: Text(option.$4),
+                  onTap: () => Navigator.pop(ctx, option.$1),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('稍后处理'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'replace') {
+      final yes = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: const Text('确认覆盖原文件？'),
+          content: Text('$target\n\n原文件内容将被替换，此操作无法在客户端撤销。'),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+                foregroundColor: Theme.of(ctx).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确认覆盖'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || yes != true) return;
+    }
+    taskAction(choice, job);
+  }
+
   void taskAction(String op, [Map? job]) {
     run('更新传输任务', () async {
-      if ((op == 'discard' || op == 'restart') && job?['State'] != 'done') {
+      if ((op == 'discard' || op == 'restart') && !finishedJob(job!)) {
         final yes = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
             title: Text(op == 'restart' ? '重新开始？' : '移除任务？'),
-            content: Text('将丢弃此任务的断点，不会删除源文件。\n${job!['Local']}'),
+            content: Text('将丢弃此任务的断点，不会删除源文件。\n${job['Local']}'),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx),
@@ -366,7 +466,7 @@ extension Transfers on _DriveState {
 
   Widget transferLink(bool wide) {
     final active = jobs.where(activeJob).length;
-    final failed = jobError != null || jobs.any((j) => j['State'] == 'failed');
+    final failed = jobError != null || jobs.any(needsAttention);
     return ListTile(
       selected: transferView,
       selectedTileColor: Theme.of(context).colorScheme.primaryContainer,
@@ -395,7 +495,9 @@ extension Transfers on _DriveState {
           (j) => switch (jobFilter) {
             '上传' => j['Upload'] as bool,
             '下载' => !j['Upload'],
-            '未完成' => j['State'] != 'done',
+            '未完成' => !finishedJob(j),
+            '待处理' => j['State'] == 'conflict',
+            '已跳过' => j['State'] == 'skipped',
             '失败' => j['State'] == 'failed',
             '已完成' => j['State'] == 'done',
             _ => true,
@@ -441,7 +543,7 @@ extension Transfers on _DriveState {
             ),
             IconButton(
               tooltip: '清除已完成',
-              onPressed: busy || !jobs.any((j) => j['State'] == 'done')
+              onPressed: busy || !jobs.any(finishedJob)
                   ? null
                   : () => taskAction('clearDone'),
               icon: const Icon(Icons.clear_all),
@@ -454,7 +556,16 @@ extension Transfers on _DriveState {
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
-                for (final name in ['全部', '下载', '上传', '未完成', '失败', '已完成'])
+                for (final name in [
+                  '全部',
+                  '下载',
+                  '上传',
+                  '待处理',
+                  '未完成',
+                  '失败',
+                  '已完成',
+                  '已跳过',
+                ])
                   TextButton(
                     onPressed: () => update(() => jobFilter = name),
                     style: TextButton.styleFrom(
@@ -510,8 +621,8 @@ extension Transfers on _DriveState {
     final bool upload = j['Upload'];
     final String state = j['State'], local = j['Local'], remote = j['Path'];
     final String name = upload
-        ? local.split(RegExp(r'[/\\]')).last
-        : remote.split('/').last;
+        ? j['NewName'] ?? local.split(RegExp(r'[/\\]')).last
+        : local.split(RegExp(r'[/\\]')).last;
     final total = j['Size'] as int, done = j['Done'] as int;
     final progress = total == 0
         ? (state == 'done' ? 1.0 : 0.0)
@@ -574,7 +685,13 @@ extension Transfers on _DriveState {
               ],
             ),
           ),
-          if (state == 'running' || state == 'queued')
+          if (state == 'conflict')
+            TextButton.icon(
+              icon: const Icon(Icons.file_copy_outlined),
+              label: const Text('处理'),
+              onPressed: busy ? null : () => resolveConflict(j),
+            )
+          else if (state == 'running' || state == 'queued')
             button('暂停', 'pause', Icons.pause)
           else if (state != 'pausing') ...[
             if (state == 'paused' || state == 'failed')

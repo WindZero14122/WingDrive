@@ -25,10 +25,7 @@ func (q *transferQueue) download(ctx context.Context, d *drive.FS, t *transfer) 
 	if err := localParents(t, true); err != nil {
 		return err
 	}
-	digest := ""
-	if h, ok := e.(interface{ ContentMD5() string }); ok {
-		digest = h.ContentMD5()
-	}
+	digest := contentMD5(e)
 	return resumeFile(ctx, t, digest, func(offset int64) (io.ReadCloser, error) {
 		src, err := d.OpenRange(ctx, e, offset)
 		if err != nil {
@@ -42,9 +39,7 @@ func (q *transferQueue) download(ctx context.Context, d *drive.FS, t *transfer) 
 }
 
 func resumeFile(ctx context.Context, t *transfer, digest string, open func(int64) (io.ReadCloser, error), progress func(int64)) error {
-	if _, err := os.Lstat(t.Local); err == nil {
-		return fs.ErrExist
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if err := t.checkTarget(os.Lstat(t.Local)); err != nil {
 		return err
 	}
 	part := t.part()
@@ -124,6 +119,15 @@ func resumeFile(ctx context.Context, t *transfer, digest string, open func(int64
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := localParents(t, false); err != nil {
+		return err
+	}
+	if err := t.checkTarget(os.Lstat(t.Local)); err != nil {
+		return err
+	}
+	if t.replace != nil {
+		return os.Rename(part, t.Local)
 	}
 	if err := publish(part, t.Local); err != nil {
 		return err

@@ -153,7 +153,7 @@ class _DriveState extends State<Drive> with WindowListener {
 
   Future<void> logout() async {
     if (busy) return;
-    if (jobs.any((j) => j['State'] != 'done')) {
+    if (jobs.any((j) => !finishedJob(j))) {
       notice('请先完成或移除未完成的传输任务');
       return;
     }

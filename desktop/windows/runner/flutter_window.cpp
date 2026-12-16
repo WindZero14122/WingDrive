@@ -55,7 +55,7 @@ bool FlutterWindow::OnCreate() {
         data.dwInfoFlags = call.method_name() == "failed" ? NIIF_WARNING : NIIF_INFO;
         wcscpy_s(data.szInfoTitle, L"WingDrive");
         wcscpy_s(data.szInfo, call.method_name() == "failed"
-            ? L"部分任务失败，请打开传输中心查看。" : L"本次传输已完成。");
+            ? L"有任务需要处理，请打开传输中心查看。" : L"本次传输已完成。");
         Shell_NotifyIconW(NIM_MODIFY, &data);
       }
       result->Success();
