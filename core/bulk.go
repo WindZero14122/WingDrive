@@ -19,7 +19,7 @@ type bulkRuntime interface {
 	canLeave(bool) error
 	leave(bool) error
 	pump()
-	runnable(string) bool
+	transferRunnable(string) bool
 	verifySource(*transfer) error
 }
 

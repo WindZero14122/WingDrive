@@ -510,7 +510,7 @@ func (q *transferQueue) start() {
 		if running >= q.limits.Parallel {
 			return
 		}
-		if t.State != "queued" || t.BulkID != "" && (q.bulk == nil || !q.bulk.runnable(t.BulkID)) {
+		if t.State != "queued" || t.BulkID != "" && (q.bulk == nil || !q.bulk.transferRunnable(t.BulkID)) {
 			continue
 		}
 		c, err := app.FromSession(q.credentials)

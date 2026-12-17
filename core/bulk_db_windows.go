@@ -123,6 +123,10 @@ func openBulkDB(file string, create bool) (*bulkDB, error) {
 			e = errQueue
 		}
 	}
+	if e == nil {
+		// Also add this index to manifests created by earlier versions.
+		e = db.exec("CREATE INDEX IF NOT EXISTS items_group_seq ON items(gid,seq)")
+	}
 	if e != nil {
 		db.close()
 		return nil, errQueue
@@ -162,6 +166,7 @@ func createBulkDB(file, owner string) error {
 			"CREATE TABLE groups (id BLOB PRIMARY KEY,data BLOB NOT NULL) WITHOUT ROWID",
 			"CREATE TABLE items (seq INTEGER PRIMARY KEY,gid BLOB NOT NULL,k BLOB NOT NULL,st BLOB NOT NULL,data BLOB NOT NULL,UNIQUE(gid,k))",
 			"CREATE INDEX items_state_seq ON items(gid,st,seq)",
+			"CREATE INDEX items_group_seq ON items(gid,seq)",
 		} {
 			if e := db.exec(sql); e != nil {
 				return e
