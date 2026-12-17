@@ -541,6 +541,54 @@ func TestPersonalUploadProfile(t *testing.T) {
 	}
 }
 
+func TestProtectedCommitStopsOnStorageFailureAndNeverRedirectsPOST(t *testing.T) {
+	for _, saveError := range []bool{false, true} {
+		var commits, redirects int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/keepUserSession.action":
+				_, _ = io.WriteString(w, "{}")
+			case "/person/initMultiUpload":
+				_, _ = io.WriteString(w, "{\"code\":\"SUCCESS\",\"data\":{\"uploadFileId\":\"id\",\"fileDataExists\":1}}")
+			case "/person/commitMultiUploadFile":
+				commits++
+				http.Redirect(w, r, "/replayed", http.StatusTemporaryRedirect)
+			case "/replayed":
+				redirects++
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		base := newTestFamilyAPI(t, server.URL).base
+		u := newUploader(base, personalUpload)
+		u.uploadURL = server.URL
+		seen := false
+		u.ctx = OnUploadCommitIntent(context.Background(), func(got string) error {
+			seen = true
+			if !strings.EqualFold(got, "D41D8CD98F00B204E9800998ECF8427E") {
+				t.Fatalf("digest %q", got)
+			}
+			if saveError {
+				return errors.New("disk full")
+			}
+			return nil
+		})
+		fast, e := pkg.NewDigest("-11", "empty.txt", 0, "D41D8CD98F00B204E9800998ECF8427E", "", false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		e = u.Write(fast)
+		server.Close()
+		want := 1
+		if saveError {
+			want = 0
+		}
+		if e == nil || !seen || commits != want || redirects != 0 {
+			t.Fatalf("saveError=%v err=%v seen=%v committed=%d replayed=%d", saveError, e, seen, commits, redirects)
+		}
+	}
+}
+
 func TestPersonalUploadKeepaliveUsesContext(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

@@ -1,20 +1,5 @@
 part of 'main.dart';
 
-const jobLabels = {
-  'queued': '等待中',
-  'running': '传输中',
-  'paused': '已暂停',
-  'pausing': '正在暂停',
-  'failed': '失败',
-  'conflict': '同名文件待处理',
-  'skipped': '已跳过',
-  'done': '已完成',
-};
-bool activeJob(Map j) =>
-    const {'queued', 'running', 'pausing'}.contains(j['State']);
-bool finishedJob(Map j) => const {'done', 'skipped'}.contains(j['State']);
-bool needsAttention(Map j) => const {'failed', 'conflict'}.contains(j['State']);
-
 extension Transfers on _DriveState {
   Future<void> transferSettings() async {
     Map<String, dynamic>? loaded;
@@ -133,7 +118,7 @@ extension Transfers on _DriveState {
     }
     closing = true;
     try {
-      if (jobs.any(activeJob)) {
+      if (hasActiveTransfers) {
         final background = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
@@ -168,11 +153,17 @@ extension Transfers on _DriveState {
           activity = '正在保存传输进度';
         });
         final watch = Stopwatch()..start();
-        applyJobs(await core!.call('pauseAll'));
-        while (mounted && jobs.any(activeJob)) {
+        if (jobs.any(activeJob)) applyJobs(await core!.call('pauseAll'));
+        for (final group in bulkJobs.where(activeBulk).toList()) {
+          await changeBulk(group['ID'] as String, 'bulkPause');
+        }
+        while (mounted && hasActiveTransfers) {
           if (watch.elapsed.inSeconds >= 15) throw '暂停仍在进行，请稍后再退出';
           await Future<void>.delayed(const Duration(milliseconds: 200));
-          if (mounted) applyJobs(await core!.call('jobs'));
+          if (mounted && jobs.any(activeJob))
+            applyJobs(await core!.call('jobs'));
+          if (mounted && bulkJobs.any(activeBulk))
+            await pollBulk(initial: true);
         }
       }
       if (mounted && disk != null) await disconnectDrive();
@@ -197,17 +188,35 @@ extension Transfers on _DriveState {
     'Dir': e['Dir'] == true,
   };
   Future<void> uploadFolder() async {
+    final targetFamily = family;
+    final targetPath = path;
+    final client = core;
+    final session = bulkSessionRevision;
     final folder = await widget.pickDirectory(confirmButtonText: '上传此文件夹');
-    if (folder == null || !mounted) return;
-    await enqueue([
-      {
-        'Upload': true,
-        'Dir': true,
-        'Family': family,
-        'Path': path,
-        'Local': folder,
-      },
-    ]);
+    if (folder == null ||
+        !mounted ||
+        client != core ||
+        session != bulkSessionRevision)
+      return;
+    final target = (targetFamily, targetPath, folder);
+    if (!bulkRequests.containsKey(target)) {
+      try {
+        await enqueue([
+          {
+            'Upload': true,
+            'Dir': true,
+            'Family': target.$1,
+            'Path': target.$2,
+            'Local': target.$3,
+          },
+        ]);
+        return;
+      } on CoreCommandError catch (e) {
+        if (e.code != 'queue_capacity') rethrow;
+      }
+    }
+    if (mounted && client == core && session == bulkSessionRevision)
+      await startBulk(target);
   }
 
   Future<void> uploadFiles(List<XFile> files) async {
@@ -255,7 +264,9 @@ extension Transfers on _DriveState {
     final updated = result.cast<Map>();
     if (widget.native && jobs.any(activeJob) != updated.any(activeJob)) {
       unawaited(
-        windowManager.setPreventClose(disk != null || updated.any(activeJob)),
+        windowManager.setPreventClose(
+          disk != null || updated.any(activeJob) || bulkJobs.any(activeBulk),
+        ),
       );
     }
     final now = samplingClock.elapsedMilliseconds;
@@ -529,8 +540,13 @@ extension Transfers on _DriveState {
   }
 
   Widget transferLink(bool wide) {
-    final active = jobs.where(activeJob).length;
-    final failed = jobError != null || jobs.any(needsAttention);
+    final active =
+        jobs.where(activeJob).length + bulkJobs.where(activeBulk).length;
+    final failed =
+        jobError != null ||
+        bulkError != null ||
+        jobs.any(needsAttention) ||
+        bulkJobs.any(needsBulkAttention);
     return ListTile(
       selected: transferView,
       selectedTileColor: Theme.of(context).colorScheme.primaryContainer,
@@ -570,6 +586,11 @@ extension Transfers on _DriveState {
         .toList()
         .reversed
         .toList();
+    final visibleBulk = bulkJobs
+        .where((g) => showBulk(g, jobFilter))
+        .toList()
+        .reversed
+        .toList();
     return Column(
       children: [
         Row(
@@ -588,25 +609,65 @@ extension Transfers on _DriveState {
             ),
             IconButton(
               tooltip: '刷新传输记录',
-              onPressed: busy ? null : () => taskAction('jobs'),
+              onPressed: busy
+                  ? null
+                  : () => run('正在刷新传输', () async {
+                      final result = await core!.call('jobs');
+                      if (!mounted) return;
+                      applyJobs(result as List);
+                      await pollBulk(initial: true, showError: true);
+                    }),
               icon: const Icon(Icons.refresh),
             ),
             IconButton(
               tooltip: '全部暂停',
-              onPressed: busy || !jobs.any(activeJob)
+              onPressed: busy || !hasActiveTransfers
                   ? null
-                  : () => taskAction('pauseAll'),
+                  : () => run('正在暂停传输', () async {
+                      if (jobs.any(activeJob)) {
+                        final result = await core!.call('pauseAll') as List;
+                        if (!mounted) return;
+                        applyJobs(result);
+                      }
+                      for (final group
+                          in bulkJobs
+                              .where(
+                                (g) =>
+                                    g['State'] == 'running' ||
+                                    g['State'] == 'scanning',
+                              )
+                              .toList()) {
+                        if (!mounted) return;
+                        await changeBulk(group['ID'] as String, 'bulkPause');
+                      }
+                    }),
               icon: const Icon(Icons.pause_circle_outline),
             ),
             IconButton(
               tooltip: '全部继续',
-              onPressed: busy || !jobs.any((j) => j['State'] == 'paused')
+              onPressed:
+                  busy ||
+                      (!jobs.any((j) => j['State'] == 'paused') &&
+                          !bulkJobs.any((g) => g['State'] == 'paused'))
                   ? null
-                  : () => taskAction('resumeAll'),
+                  : () => run('正在继续传输', () async {
+                      if (jobs.any((j) => j['State'] == 'paused')) {
+                        final result = await core!.call('resumeAll') as List;
+                        if (!mounted) return;
+                        applyJobs(result);
+                      }
+                      for (final group
+                          in bulkJobs
+                              .where((g) => g['State'] == 'paused')
+                              .toList()) {
+                        if (!mounted) return;
+                        await changeBulk(group['ID'] as String, 'bulkResume');
+                      }
+                    }),
               icon: const Icon(Icons.play_circle_outline),
             ),
             IconButton(
-              tooltip: '清除已完成',
+              tooltip: bulkJobs.isEmpty ? '清除已完成' : '清除已完成的普通传输',
               onPressed: busy || !jobs.any(finishedJob)
                   ? null
                   : () => taskAction('clearDone'),
@@ -651,6 +712,17 @@ extension Transfers on _DriveState {
           ),
         ),
         const Divider(height: 1),
+        if (bulkError != null)
+          ListTile(
+            dense: true,
+            leading: Icon(Icons.error_outline, color: colors.error),
+            title: Text(bulkError!),
+            trailing: IconButton(
+              tooltip: '关闭批量任务提示',
+              onPressed: () => update(() => bulkError = null),
+              icon: const Icon(Icons.close),
+            ),
+          ),
         if (jobError != null)
           ListTile(
             leading: Icon(Icons.error_outline, color: colors.error),
@@ -661,12 +733,14 @@ extension Transfers on _DriveState {
             ),
           ),
         Expanded(
-          child: visible.isEmpty
+          child: visible.isEmpty && visibleBulk.isEmpty
               ? const Center(child: Text('暂无传输任务'))
               : ListView.separated(
-                  itemCount: visible.length,
+                  itemCount: visibleBulk.length + visible.length,
                   separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (_, i) => jobRow(visible[i]),
+                  itemBuilder: (_, i) => i < visibleBulk.length
+                      ? bulkCard(visibleBulk[i])
+                      : jobRow(visible[i - visibleBulk.length]),
                 ),
         ),
         const Divider(height: 1),

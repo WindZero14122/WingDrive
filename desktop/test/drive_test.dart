@@ -252,6 +252,7 @@ Future<void> openFileByName(WidgetTester t, String name) async {
 }
 
 void main() {
+  bulkUploadTests();
   testWidgets(
     'drive mapping needs consent, retains selected folder and disconnects',
     (t) async {
@@ -1109,6 +1110,7 @@ void main() {
       'restore',
       'accounts',
       'jobs',
+      'bulkList',
       'pins',
       'list',
       'space',
@@ -1120,6 +1122,7 @@ void main() {
       'restore',
       'accounts',
       'jobs',
+      'bulkList',
       'pins',
       'list',
       'space',
@@ -1157,4 +1160,239 @@ void main() {
       expect(find.text('家庭相册'), findsOneWidget);
     });
   }
+}
+
+class BulkFake extends Fake {
+  BulkFake({this.capacity = true, this.loseReceipt = false});
+  final bool capacity;
+  bool loseReceipt;
+  final starts = <String>[];
+  final offsets = <int>[];
+  final filters = <String>[];
+  int discards = 0;
+  final decisions = <(String, String)>[];
+  bool childResolved = false;
+  Map<String, dynamic>? group;
+
+  @override
+  Future<dynamic> call(
+    String op, {
+    String family = '',
+    String path = '.',
+    String? local,
+    Map<String, dynamic> options = const {},
+    void Function(String)? onCode,
+  }) async {
+    switch (op) {
+      case 'enqueue':
+        ops.add(op);
+        if (!capacity) throw '没有收到响应';
+        throw const CoreCommandError('queue_capacity', '队列额度不足');
+      case 'bulkStart':
+        final id = options['ID'] as String;
+        starts.add(id);
+        expect(id, matches(RegExp(r'^[a-f0-9]{32}$')));
+        expect(local, r'C:\Tree');
+        expect(path, '.');
+        expect(family, '');
+        if (loseReceipt) {
+          loseReceipt = false;
+          throw '没有收到批量创建回执';
+        }
+        return group = {
+          'ID': id,
+          'Name': '大目录',
+          'Local': local,
+          'Path': path,
+          'Family': family,
+          'State': 'running',
+          'Scanned': 10000,
+          'Total': 10000,
+          'Done': 300,
+          'Failed': 2,
+          'Conflict': 1,
+          'Skipped': 0,
+        };
+      case 'bulkList':
+        return [if (group != null) group];
+      case 'bulkDetail':
+        expect(options['ID'], group!['ID']);
+        expect(options['Count'], 50);
+        final offset = options['Offset'] as int;
+        offsets.add(offset);
+        final filter = options['StateFilter'] as String? ?? '';
+        filters.add(filter);
+        if (filter == 'conflict' && childResolved) {
+          return {'Items': [], 'Total': 0, 'NextOffset': -1};
+        }
+        return {
+          'Items': [
+            {
+              'Key': offset == 0 ? 'a' : 'b',
+              'State': offset == 0
+                  ? (childResolved ? 'done' : 'conflict')
+                  : 'failed',
+              'ReceiptPending': offset != 0,
+              'Actions': offset != 0
+                  ? ['retry', 'skip']
+                  : !childResolved
+                  ? ['retry', 'skip', 'keepBoth', 'replace']
+                  : <String>[],
+              'Local': offset == 0 ? r'C:\Tree\a.txt' : r'C:\Tree\b.txt',
+              'Path': 'Tree',
+              'Size': 4,
+              'Done': 0,
+              'Dir': false,
+            },
+          ],
+          'Total': 10000,
+          'NextOffset': offset == 0 ? 50 : -1,
+        };
+      case 'bulkItem':
+        expect(options['ID'], group!['ID']);
+        decisions.add((
+          options['ItemID'] as String,
+          options['Action'] as String,
+        ));
+        childResolved = true;
+        return group;
+      case 'bulkDiscard':
+        expect(options['ID'], group!['ID']);
+        expect(group!['State'], 'paused');
+        discards++;
+        group = null;
+        return true;
+      case 'bulkPause':
+      case 'bulkResume':
+        expect(options['ID'], group!['ID']);
+        group = {...group!, 'State': op == 'bulkPause' ? 'paused' : 'running'};
+        return group;
+      default:
+        return super.call(
+          op,
+          family: family,
+          path: path,
+          local: local,
+          options: options,
+          onCode: onCode,
+        );
+    }
+  }
+}
+
+Future<void> openManualFolder(WidgetTester t) async {
+  await t.tap(find.text('上传'));
+  await t.pumpAndSettle();
+  await t.tap(find.text('上传文件夹'));
+  await t.pumpAndSettle();
+}
+
+Widget bulkTestHome(BulkFake fake) => MaterialApp(
+  home: Drive(
+    createCore: () => fake,
+    pickDirectory: ({String? confirmButtonText}) async => r'C:\Tree',
+  ),
+);
+
+void bulkUploadTests() {
+  testWidgets(
+    'bulk group opens from pre-admission capacity failure and pages details',
+    (t) async {
+      final fake = BulkFake();
+      await t.pumpWidget(bulkTestHome(fake));
+      await t.pumpAndSettle();
+      await openManualFolder(t);
+      expect(fake.starts, hasLength(1));
+      expect(find.text('大目录'), findsOneWidget);
+      expect(find.text('已上传 300 / 10000 项'), findsOneWidget);
+      expect(find.text('失败 2'), findsOneWidget);
+
+      await t.tap(find.byTooltip('暂停批量上传'));
+      await t.pumpAndSettle();
+      expect(fake.group!['State'], 'paused');
+      await t.tap(find.byTooltip('继续批量上传'));
+      await t.pumpAndSettle();
+      expect(fake.group!['State'], 'running');
+
+      await t.tap(find.text('查看批量明细'));
+      await t.pumpAndSettle();
+      expect(find.text('a.txt'), findsOneWidget);
+      await t.tap(find.byTooltip('处理这一项'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('覆盖'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(fake.decisions, isEmpty);
+      await t.tap(find.byTooltip('处理这一项'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('保留两份'));
+      await t.pumpAndSettle();
+      expect(fake.decisions, [('a', 'keepBoth')]);
+      await t.tap(find.text('下一页'));
+      await t.pumpAndSettle();
+      expect(fake.offsets, [0, 0, 50]);
+      expect(find.text('a.txt'), findsNothing);
+      expect(find.text('b.txt'), findsOneWidget);
+      expect(find.textContaining('上传回执待核对'), findsOneWidget);
+      await t.tap(find.byTooltip('处理这一项'));
+      await t.pumpAndSettle();
+      expect(find.text('核对云端'), findsOneWidget);
+      expect(find.text('覆盖'), findsNothing);
+      await t.tapAt(const Offset(1, 1));
+      await t.pumpAndSettle();
+      await t.tap(find.text('上一页'));
+      await t.pumpAndSettle();
+      expect(fake.offsets.last, 0);
+
+      await t.tap(find.text('全部文件'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('只看冲突').last);
+      await t.pumpAndSettle();
+      expect(fake.filters.last, 'conflict');
+      expect(find.text('共 0 项'), findsOneWidget);
+      await t.tap(find.text('关闭'));
+      await t.pumpAndSettle();
+
+      await t.tap(find.byTooltip('暂停批量上传'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('移除批量任务'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(fake.discards, 0);
+      await t.tap(find.byTooltip('移除批量任务'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('确认移除'));
+      await t.pumpAndSettle();
+      expect(fake.discards, 1);
+      expect(find.text('暂无传输任务'), findsOneWidget);
+    },
+  );
+
+  testWidgets('ambiguous regular enqueue never starts a bulk upload', (
+    t,
+  ) async {
+    final fake = BulkFake(capacity: false);
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openManualFolder(t);
+    expect(find.text('没有收到响应'), findsOneWidget);
+    expect(fake.starts, isEmpty);
+  });
+
+  testWidgets('bulk retry for the same source keeps the original id', (
+    t,
+  ) async {
+    final fake = BulkFake(loseReceipt: true);
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openManualFolder(t);
+    expect(fake.starts, hasLength(1));
+    expect(find.textContaining('暂未确认批量任务'), findsOneWidget);
+    await openManualFolder(t);
+    expect(fake.starts, hasLength(2));
+    expect(fake.starts.first, fake.starts.last);
+    expect(fake.ops.where((op) => op == 'enqueue'), hasLength(1));
+  });
 }

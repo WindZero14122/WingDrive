@@ -3,6 +3,15 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 
+class CoreCommandError implements Exception {
+  const CoreCommandError(this.code, this.message);
+
+  final String code;
+  final String message;
+  @override
+  String toString() => message;
+}
+
 class Core {
   Process? _process;
   Completer<dynamic>? _pending;
@@ -43,7 +52,13 @@ class Core {
               _pending = null;
               _backgroundPending = false;
               if (msg['error'] != null) {
-                pending?.completeError(msg['error']);
+                final error = msg['error'];
+                final code = msg['errorCode'];
+                pending?.completeError(
+                  Platform.isWindows && code is String && error is String
+                      ? CoreCommandError(code, error)
+                      : error,
+                );
               } else {
                 pending?.complete(msg['result']);
               }
@@ -104,7 +119,7 @@ class Core {
     }
     if (_closed || _process == null) throw '连接已关闭，请重新登录';
     if (_pending != null) throw '正在处理上一项操作';
-    _backgroundPending = op == 'thumb' || op == 'jobs';
+    _backgroundPending = op == 'thumb' || op == 'jobs' || op == 'bulkList';
     _onCode = onCode;
     final pending = _pending = Completer<dynamic>();
     _process!.stdin.add(

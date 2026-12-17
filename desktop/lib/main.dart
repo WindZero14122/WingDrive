@@ -3,12 +3,13 @@ import 'package:flutter/gestures.dart'
     show PointerDeviceKind, DragStartBehavior;
 import 'package:file_selector/file_selector.dart';
 import 'core.dart';
+import 'job_status.dart';
 import 'preferences.dart';
 import 'document.dart';
 import 'pdf.dart';
 import 'dart:convert';
 import 'dart:async';
-import 'dart:math' show max;
+import 'dart:math' show max, Random;
 import 'dart:io'
     show Directory, FileSystemEntity, FileSystemEntityType, FileSystemEvent;
 import 'package:media_kit/media_kit.dart';
@@ -21,6 +22,7 @@ part 'marquee.dart';
 part 'places.dart';
 part 'preview.dart';
 part 'transfers.dart';
+part 'bulk_uploads.dart';
 part 'share.dart';
 part 'recycle.dart';
 part 'accounts.dart';
@@ -94,16 +96,6 @@ const blue = Color(0xff1264c4),
     muted = Color(0xff586879),
     wash = Color(0xfff3f6fa);
 
-String sizeText(int n) {
-  var v = n.toDouble();
-  for (final u in ['B', 'KB', 'MB', 'GB', 'TB']) {
-    if (v < 1024 || u == 'TB')
-      return '${v.toStringAsFixed(u == 'B' ? 0 : 1)} $u';
-    v /= 1024;
-  }
-  return '';
-}
-
 String child(String parent, String name) =>
     parent == '.' ? name : '$parent/$name';
 
@@ -136,7 +128,7 @@ class _DriveState extends State<Drive> with WindowListener {
   late String? requestedUpload = widget.uploadPath;
   @override
   void onWindowClose() {
-    if (jobs.any(activeJob) || disk != null) unawaited(handleClose());
+    if (hasActiveTransfers || disk != null) unawaited(handleClose());
   }
 
   Core? core;
@@ -152,6 +144,14 @@ class _DriveState extends State<Drive> with WindowListener {
   final filesFocus = FocusNode();
   Timer? poll;
   List<Map> jobs = [];
+  List<Map> bulkJobs = [];
+  int bulkSessionRevision = 0;
+  final bulkRequests = <(String, String, String), String>{};
+  final bulkSamples = <String, (int, int, double)>{};
+  int lastBulkPoll = -1500;
+  String? bulkError;
+  bool get hasActiveTransfers =>
+      jobs.any(activeJob) || bulkJobs.any(activeBulk);
   String jobCursor = '';
   final batchIssues = <String>{};
   bool batchCompleted = false;
@@ -231,18 +231,22 @@ class _DriveState extends State<Drive> with WindowListener {
 
   Future<void> logout() async {
     if (busy) return;
-    if (jobs.any((j) => !finishedJob(j))) {
-      notice('请先完成或移除未完成的传输任务');
+    if (jobs.any((j) => !finishedJob(j)) ||
+        bulkJobs.any((g) => g['State'] != 'done')) {
+      notice('请先完成或移除未完成的传输任务。批量上传可暂停后移除。');
       return;
     }
     final next = accounts.length > 1 ? accounts[1] : null;
-    if (pins.isNotEmpty || jobs.isNotEmpty || next != null) {
+    if (pins.isNotEmpty ||
+        jobs.isNotEmpty ||
+        bulkJobs.isNotEmpty ||
+        next != null) {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('退出登录？'),
           content: Text(
-            '将清除当前账号在本机的 ${pins.length} 个收藏位置和 ${jobs.length} 条传输记录。云盘文件不会被删除。${next == null ? '' : '\n\n退出后切换至 ${accountName(next)}。'}',
+            '将清除当前账号在本机的 ${pins.length} 个收藏位置和 ${jobs.length} 条普通传输记录及批量上传记录。云盘文件不会被删除。${next == null ? '' : '\n\n退出后切换至 ${accountName(next)}。'}',
           ),
           actions: [
             TextButton(
@@ -278,6 +282,12 @@ class _DriveState extends State<Drive> with WindowListener {
     scanStatus.clear();
     poll?.cancel();
     jobs = [];
+    bulkJobs = [];
+    bulkSessionRevision++;
+    bulkRequests.clear();
+    bulkSamples.clear();
+    lastBulkPoll = -1500;
+    bulkError = null;
     jobCursor = '';
     batchIssues.clear();
     batchCompleted = false;
@@ -332,6 +342,8 @@ class _DriveState extends State<Drive> with WindowListener {
         setState(() => accounts = profiles.cast<Map>());
         await pollJobs(initial: true);
         if (!mounted || core != c) return;
+        await pollBulk(initial: true);
+        if (!mounted || core != c) return;
         if (widget.native) {
           try {
             final saved = await c.call('backups');
@@ -343,7 +355,7 @@ class _DriveState extends State<Drive> with WindowListener {
         }
         poll = Timer.periodic(const Duration(milliseconds: 600), (_) {
           checkBackups();
-          pollJobs();
+          pollTransfers();
           checkUpload();
         });
         final stored = await c.call('pins') as List? ?? [];
@@ -375,7 +387,7 @@ class _DriveState extends State<Drive> with WindowListener {
     try {
       await action();
     } catch (e) {
-      if (mounted) setState(() => error = e is String ? e : '操作失败，请检查文件和访问权限');
+      if (mounted) setState(() => error = transferError(e, '操作失败，请检查文件和访问权限'));
     } finally {
       if (mounted) setState(() => busy = false);
     }

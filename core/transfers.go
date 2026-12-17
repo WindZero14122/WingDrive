@@ -39,9 +39,13 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
-	SyncDigest                   string `json:",omitempty"`
-	BackupFolder, BackupIdentity string `json:",omitempty"`
-	BackupID                     string `json:",omitempty"`
+	BulkID                       string           `json:",omitempty"`
+	BulkCommit                   string           `json:",omitempty"`
+	BulkConfirm                  *bulkObservation `json:",omitempty"`
+	BulkReplace                  bool             `json:",omitempty"`
+	SyncDigest                   string           `json:",omitempty"`
+	BackupFolder, BackupIdentity string           `json:",omitempty"`
+	BackupID                     string           `json:",omitempty"`
 	observed, replace            fs.FileInfo
 	KeepBoth                     bool `json:",omitempty"`
 	sent                         int64
@@ -51,6 +55,8 @@ type transfer struct {
 	cancel     context.CancelFunc
 }
 type transferQueue struct {
+	bulkErr     error
+	bulk        bulkRuntime
 	cursor      string
 	previous    []transferView
 	store       *queueStore
@@ -87,7 +93,11 @@ func (q *transferQueue) load() error {
 		if t == nil || !validToken(t.Key) || !filepath.IsAbs(t.Local) {
 			return errQueue
 		}
-		if !t.finished() && t.State != "failed" {
+		if t.BulkID != "" {
+			if t.State == "running" || t.State == "pausing" {
+				t.State = "queued"
+			}
+		} else if !t.finished() && t.State != "failed" {
 			t.State = "paused"
 		}
 		if !t.Upload && !t.Dir && !t.finished() {
@@ -126,9 +136,17 @@ func (q *transferQueue) save() error {
 func (q *transferQueue) release(forget bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if forget && q.bulkErr != nil {
+		return errBulkStorage
+	}
 	for _, t := range q.items {
 		if forget && !t.finished() {
 			return errRunning
+		}
+	}
+	if q.bulk != nil {
+		if err := q.bulk.leave(forget); err != nil {
+			return err
 		}
 	}
 	clear(q.credentials)
@@ -158,9 +176,29 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 			lock.Close()
 			return nil, err
 		}
+		q.bulk, q.bulkErr = openBulk(q)
 		s.queue = q
 	}
 	q := s.queue
+	if strings.HasPrefix(r.Op, "bulk") {
+		if q.bulkErr != nil {
+			return nil, errBulkStorage
+		}
+		if q.bulk == nil {
+			return nil, fs.ErrInvalid
+		}
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if r.Op != "bulkDetail" {
+			data, err := s.client.MarshalSession()
+			if err != nil {
+				return nil, err
+			}
+			clear(q.credentials)
+			q.credentials = data
+		}
+		return q.bulk.command(r)
+	}
 	switch r.Op {
 	case "backups", "addBackup", "pauseBackup", "resumeBackup", "removeBackup":
 		return q.configureBackup(r)
@@ -328,6 +366,9 @@ func (q *transferQueue) command(r request) error {
 		return nil
 	case "pauseAll", "resumeAll":
 		for _, t := range q.items {
+			if t.BulkID != "" {
+				continue
+			}
 			if r.Op == "pauseAll" {
 				if t.cancel != nil {
 					t.State = "pausing"
@@ -344,11 +385,11 @@ func (q *transferQueue) command(r request) error {
 	case "enqueue":
 		return q.enqueue(r.Tasks)
 	case "clearDone":
-		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool { return t.finished() })
+		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool { return t.BulkID == "" && t.finished() })
 		return q.save()
 	}
 	for i, t := range q.items {
-		if t.Key != r.ID {
+		if t.Key != r.ID || t.BulkID != "" {
 			continue
 		}
 		if t.cancel != nil {
@@ -426,6 +467,9 @@ func (q *transferQueue) start() {
 	if q.ctx.Err() != nil {
 		return
 	}
+	if q.bulk != nil {
+		q.bulk.pump()
+	}
 	running := 0
 	for _, t := range q.items {
 		if t.cancel != nil {
@@ -436,7 +480,7 @@ func (q *transferQueue) start() {
 		if running >= q.limits.Parallel {
 			return
 		}
-		if t.State != "queued" {
+		if t.State != "queued" || t.BulkID != "" && (q.bulk == nil || !q.bulk.runnable(t.BulkID)) {
 			continue
 		}
 		c, err := app.FromSession(q.credentials)
@@ -466,19 +510,32 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 			err = errBackupRoot
 		}
 	}
-	if err == nil {
-		err = q.prepareFolder(ctx, d, t)
-	}
-	if err == nil && !t.Dir && t.KeepBoth {
-		err = q.chooseName(ctx, d, t)
-	}
-	if err == nil && !t.Dir {
-		if t.Upload {
-			err = q.upload(ctx, d, t)
-		} else {
-			err = q.download(ctx, d, t)
+	// A possible remote commit is always reconciled read-only, even if the
+	// source no longer exists. In particular, it may not recreate directories.
+	if err == nil && t.BulkCommit != "" {
+		entry, statErr := d.StatContext(ctx, path.Join(t.Path, t.targetName()))
+		if statErr != nil || !bulkCommitMatches(t, entry) {
+			err = errBulkReceipt
+		}
+	} else {
+		if err == nil && t.BulkID != "" {
+			err = q.bulk.verifySource(t)
+		}
+		if err == nil {
+			err = q.prepareFolder(ctx, d, t)
+		}
+		if err == nil && !t.Dir && t.KeepBoth {
+			err = q.chooseName(ctx, d, t)
+		}
+		if err == nil && !t.Dir {
+			if t.Upload {
+				err = q.upload(ctx, d, t)
+			} else {
+				err = q.download(ctx, d, t)
+			}
 		}
 	}
+
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	t.cancel()
@@ -496,6 +553,9 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	case errors.As(err, &conflict):
 		t.State = "conflict"
 		t.observed = conflict.info
+		if t.BulkID != "" {
+			t.BulkConfirm = observeBulk(conflict.info)
+		}
 	default:
 		t.State = "failed"
 		t.Error = transferMessage(err)
@@ -505,6 +565,8 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 }
 func transferMessage(err error) string {
 	switch {
+	case errors.Is(err, errBulkReceipt):
+		return "上传结果尚无法确认；重试只核对云端，不会重传。"
 	case errors.Is(err, errBackupRoot):
 		return "备份源目录已变化，未上传"
 	case errors.Is(err, errUnsafeTree):
@@ -534,11 +596,37 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		return app.ErrSourceChanged
 	}
 	dest := path.Join(t.Path, t.targetName())
+	if t.BulkID != "" && t.BulkReplace {
+		entry, statErr := d.StatContext(ctx, dest)
+		if statErr != nil {
+			return statErr
+		}
+		if !t.BulkConfirm.matches(entry) {
+			return &collision{entry}
+		}
+		t.replace = entry
+	}
 	check := func() error { return t.checkTarget(d.StatContext(ctx, dest)) }
 	if err := check(); err != nil {
 		return err
 	}
 	ctx = app.BeforeUploadCommit(ctx, check)
+	if t.BulkID != "" {
+		ctx = app.OnUploadCommitIntent(ctx, func(digest string) error {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			if !validToken(digest) {
+				return errQueue
+			}
+			old := t.BulkCommit
+			t.BulkCommit = digest
+			if err := q.save(); err != nil {
+				t.BulkCommit = old
+				return err
+			}
+			return nil
+		})
+	}
 	ctx = app.TrackUpload(ctx, t.Checkpoint, func(cp app.UploadCheckpoint) error {
 		q.mu.Lock()
 		defer q.mu.Unlock()
@@ -550,7 +638,23 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	ctx = app.WrapUploadBody(ctx, func(r io.Reader) io.Reader {
 		return pacedReader{ctx, &q.up, r, func(n int) { q.mu.Lock(); t.sent += int64(n); q.mu.Unlock() }}
 	})
-	entry, err := d.PutFile(ctx, dest, t.Local, drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil})
+	options := drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil}
+	var entry drive.Entry
+	if t.BulkID != "" {
+		file, openErr := os.Open(t.Local)
+		if openErr != nil {
+			return openErr
+		}
+		defer file.Close()
+		opened, statErr := file.Stat()
+		if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
+			opened.Size() != t.Size || opened.ModTime().UnixNano() != t.Modified {
+			return app.ErrSourceChanged
+		}
+		entry, err = d.Put(ctx, dest, file, opened.Size(), options)
+	} else {
+		entry, err = d.PutFile(ctx, dest, t.Local, options)
+	}
 	if err != nil {
 		return err
 	}

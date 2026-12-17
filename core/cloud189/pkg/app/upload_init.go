@@ -52,6 +52,13 @@ type UploadCheckpoint struct {
 type uploadKey struct{}
 type bodyKey struct{}
 type commitCheckKey struct{}
+type commitIntentKey struct{}
+
+// Before the first attempt to commit, persist the exact content digest.
+// An error stops the request so callers can fail closed on a disk write error.
+func OnUploadCommitIntent(ctx context.Context, save func(string) error) context.Context {
+	return context.WithValue(ctx, commitIntentKey{}, save)
+}
 
 func BeforeUploadCommit(ctx context.Context, check func() error) context.Context {
 	return context.WithValue(ctx, commitCheckKey{}, check)
@@ -187,6 +194,8 @@ func (u *uploader) encrypt(params url.Values) (string, error) {
 }
 
 func (u *uploader) request(method, endpoint string, params url.Values, result any) error {
+	_, hasIntent := u.ctx.Value(commitIntentKey{}).(func(string) error)
+	commitOnce := hasIntent && endpoint == u.endpoint("commitMultiUploadFile")
 	build := func() (*http.Request, error) {
 		encrypted, err := u.encrypt(params)
 		if err != nil {
@@ -204,6 +213,10 @@ func (u *uploader) request(method, endpoint string, params url.Values, result an
 		if err != nil {
 			return nil, err
 		}
+		if commitOnce {
+			// Do not let net/http replay a protected POST through a 307/308.
+			req.GetBody = nil
+		}
 		req.Header.Set("decodefields", "familyId,parentFolderId,fileName,fileMd5,fileSize,sliceMd5,sliceSize,albumId,extend,lazyCheck,isLog")
 		req.Header.Set("accept", "application/json;charset=UTF-8")
 		req.Header.Set("cache-control", "no-cache")
@@ -214,7 +227,11 @@ func (u *uploader) request(method, endpoint string, params url.Values, result an
 		req = invoker.WithSignParams(req, encrypted)
 		return req, nil
 	}
-	if err := u.api.invoker.DoBuilt(build, result, 5); err != nil {
+	attempts := 5
+	if commitOnce {
+		attempts = 1
+	}
+	if err := u.api.invoker.DoBuilt(build, result, attempts); err != nil {
 		return err
 	}
 	if response, ok := result.(interface{ GetCode() string }); ok {
@@ -389,6 +406,11 @@ func (r *uploadResult) GetCode() string { return r.Code }
 func (u *uploader) commitUpload(source pkg.Source, uploadID string, uploaded bool) error {
 	if check, ok := u.ctx.Value(commitCheckKey{}).(func() error); ok {
 		if err := check(); err != nil {
+			return err
+		}
+	}
+	if save, ok := u.ctx.Value(commitIntentKey{}).(func(string) error); ok {
+		if err := save(source.MD5()); err != nil {
 			return err
 		}
 	}

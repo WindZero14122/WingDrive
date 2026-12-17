@@ -123,7 +123,18 @@ func (s *session) canLeave(parent context.Context, forget bool) error {
 	q := s.queue
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if forget && q.bulkErr != nil {
+		return errBulkStorage
+	}
+	if q.bulk != nil {
+		if err := q.bulk.canLeave(forget); err != nil {
+			return err
+		}
+	}
 	for _, job := range q.items {
+		if !forget && q.bulkErr != nil && job.BulkID != "" && job.cancel == nil {
+			continue
+		}
 		if job.cancel != nil || job.State == "running" || job.State == "queued" || job.State == "pausing" || forget && !job.finished() {
 			return errRunning
 		}
@@ -203,6 +214,9 @@ func (s *session) activate(parent context.Context, id string, fresh *app.Client,
 		return err
 	}
 	if err = next.save(client); err != nil {
+		if candidate.queue.bulk != nil {
+			_ = candidate.queue.bulk.leave(false)
+		}
 		candidate.queue.lock.Close()
 		return err
 	}

@@ -193,7 +193,7 @@ extension Accounts on _DriveState {
                       ? () => Navigator.pop(ctx, 'profile')
                       : () => Navigator.pop(ctx, account['ID']),
                 ),
-              if (jobs.any(activeJob)) const Text('切换或添加账号前，请先暂停传输。'),
+              if (hasActiveTransfers) const Text('切换或添加账号前，请先暂停传输。'),
             ],
           ),
         ),
@@ -203,9 +203,7 @@ extension Accounts on _DriveState {
             child: const Text('关闭'),
           ),
           FilledButton.icon(
-            onPressed: jobs.any(activeJob)
-                ? null
-                : () => Navigator.pop(ctx, ''),
+            onPressed: hasActiveTransfers ? null : () => Navigator.pop(ctx, ''),
             icon: const Icon(Icons.person_add_alt),
             label: const Text('添加账号'),
           ),
@@ -218,7 +216,7 @@ extension Accounts on _DriveState {
       await editAlias(accounts.firstWhere((a) => a['ID'] == id.substring(5)));
       return;
     }
-    if (jobs.any(activeJob)) {
+    if (hasActiveTransfers) {
       notice('请先暂停传输');
       return;
     }

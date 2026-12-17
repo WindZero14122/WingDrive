@@ -20,7 +20,7 @@ extension WindowsIntegration on _DriveState {
     await core!.call('unmount');
     if (!mounted) return;
     update(() => disk = null);
-    if (widget.native) await windowManager.setPreventClose(jobs.any(activeJob));
+    if (widget.native) await windowManager.setPreventClose(hasActiveTransfers);
   }
 
   Future<void> diskSettings() async {

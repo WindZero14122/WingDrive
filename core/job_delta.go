@@ -30,10 +30,11 @@ func (t *transfer) view() transferView {
 // this helper's single desktop pipe. Lost replies and new queues force a reset.
 func (q *transferQueue) jobReply(r request) any {
 	delta := r.Op == "jobs" && r.Delta
-	result := jobDelta{Count: len(q.items)}
-	reset := !delta || q.cursor == "" || r.Cursor != q.cursor || len(q.previous) != len(q.items)
+	items := visibleJobs(q.items)
+	result := jobDelta{Count: len(items)}
+	reset := !delta || q.cursor == "" || r.Cursor != q.cursor || len(q.previous) != len(items)
 	if !reset {
-		for i, t := range q.items {
+		for i, t := range items {
 			if q.previous[i].Key != t.Key {
 				reset = true
 				break
@@ -45,8 +46,8 @@ func (q *transferQueue) jobReply(r request) any {
 		}
 	}
 	if reset {
-		views := make([]transferView, len(q.items))
-		for i, t := range q.items {
+		views := make([]transferView, len(items))
+		for i, t := range items {
 			views[i] = t.view()
 		}
 		if !delta {

@@ -19,6 +19,8 @@ import (
 )
 
 type request struct {
+	Offset, Count                   int
+	ItemID, Action, StateFilter     string
 	Delta                           bool
 	Cursor                          string
 	TwoWay                          bool
@@ -155,6 +157,12 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 				message = "传输记录最多 5000 项，请清除已完成记录或分批添加"
 			case errors.Is(err, errUnsafeTree):
 				message = "目录包含链接、重名或 Windows 不支持的名称，未添加本批任务"
+			case errors.Is(err, errBulkUnverified):
+				message = "无法确认同名文件是否仍是原对象，不会覆盖。请选择保留两份或跳过。"
+			case errors.Is(err, errBulkStorage):
+				message = "批量清单无法读取。普通传输仍可用；请保留清单和断点，不要删除后重试。"
+			case errors.Is(err, errBulkLimit):
+				message = "批量清单达到保存上限；请移除无需保留的批量记录。"
 			case errors.Is(err, errQueue):
 				message = "传输记录无法读取或保存，请检查磁盘和其他客户端窗口"
 			case errors.Is(err, errRunning):
@@ -186,7 +194,11 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 			case r.Op == "login" || r.Op == "addAccount":
 				message = "二维码已失效或登录服务不可用，请刷新"
 			}
-			emit(map[string]string{"error": message})
+			if r.Op == "enqueue" && errors.Is(err, errFull) {
+				emit(map[string]string{"error": message, "errorCode": "queue_capacity"})
+			} else {
+				emit(map[string]string{"error": message})
+			}
 		} else {
 			emit(map[string]any{"result": result})
 		}
@@ -197,10 +209,10 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	if s.disk != nil && (r.Op == "logout" || r.Op == "switchAccount" || r.Op == "addAccount" || r.Op == "restore" || r.Op == "login") {
 		return nil, errMounted
 	}
-	if r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" {
+	if r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
 		s.bin = nil
 	}
-	if r.Op != "saveShare" && r.Op != "jobs" {
+	if r.Op != "saveShare" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
 		s.pendingShare = nil
 	}
 	timeout := 45 * time.Second
@@ -361,7 +373,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		}
 		return nil, openLocal(name, reveal)
 	case "backups", "addBackup", "scanBackup", "pauseBackup", "resumeBackup", "removeBackup", "reverseSync",
-		"jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits", "keepBoth", "skip", "replace":
+		"jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits", "keepBoth", "skip", "replace", "bulkStart", "bulkList", "bulkDetail", "bulkPause", "bulkResume", "bulkItem", "bulkDiscard":
 		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {
