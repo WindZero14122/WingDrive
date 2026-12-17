@@ -2,16 +2,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, DragStartBehavior;
 import 'package:file_selector/file_selector.dart';
+
 import 'core.dart';
 import 'job_status.dart';
 import 'preferences.dart';
 import 'document.dart';
 import 'pdf.dart';
+
 import 'dart:convert';
 import 'dart:async';
 import 'dart:math' show max, Random;
 import 'dart:io'
     show Directory, FileSystemEntity, FileSystemEntityType, FileSystemEvent;
+
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:flutter/services.dart';
@@ -35,6 +38,7 @@ Future<void> main(List<String> args) async {
   MediaKit.ensureInitialized();
   await windowManager.ensureInitialized();
   await windowManager.setMinimumSize(const Size(420, 420));
+  await windowManager.setPreventClose(true);
   await windowManager.setTitleBarStyle(
     TitleBarStyle.hidden,
     windowButtonVisibility: false,
@@ -128,7 +132,7 @@ class _DriveState extends State<Drive> with WindowListener {
   late String? requestedUpload = widget.uploadPath;
   @override
   void onWindowClose() {
-    if (hasActiveTransfers || disk != null) unawaited(handleClose());
+    if (!closing) unawaited(hideToTray());
   }
 
   Core? core;
@@ -204,7 +208,9 @@ class _DriveState extends State<Drive> with WindowListener {
     if (widget.native) {
       windowManager.addListener(this);
       const MethodChannel('wingdrive/tray').setMethodCallHandler((call) async {
-        if (call.method == 'openTransfers' && mounted && signed) {
+        if (call.method == 'exit' && mounted) {
+          unawaited(handleClose());
+        } else if (call.method == 'openTransfers' && mounted && signed) {
           update(() {
             transferView = true;
             jobFilter = '全部';

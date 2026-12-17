@@ -1,14 +1,17 @@
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart' hide Fake;
 import 'package:wingdrive/main.dart';
 import 'package:wingdrive/preferences.dart';
+
 import 'drive_test.dart' show Fake;
 
 Map<String, dynamic> job(String key, String state, [int done = 0]) => {
   'Key': key,
   'State': state,
+  'Error': state == 'failed' ? '测试传输失败' : '',
   'Done': done,
   'Size': 100,
   'Upload': false,
@@ -44,7 +47,91 @@ class DeltaFake extends Fake {
   }
 }
 
+class RetryUploadsFake extends Fake {
+  @override
+  Future<dynamic> call(
+    String op, {
+    String family = '',
+    String path = '.',
+    String? local,
+    Map<String, dynamic> options = const {},
+    void Function(String)? onCode,
+  }) async {
+    if (op == 'retryFailedUploads') {
+      ops.add(op);
+      expect(options, isEmpty);
+      return [
+        job('upload', 'queued')..['Upload'] = true,
+        job('download', 'failed'),
+        job('finished', 'done')..['Upload'] = true,
+      ];
+    }
+    return super.call(
+      op,
+      family: family,
+      path: path,
+      local: local,
+      options: options,
+      onCode: onCode,
+    );
+  }
+}
+
 void main() {
+  testWidgets('failed uploads page retries only upload rows with one request', (
+    t,
+  ) async {
+    final fake = RetryUploadsFake();
+    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+    await t.pumpAndSettle();
+    final dynamic state = t.state(find.byType(Drive));
+    state.poll.cancel();
+    Transfers(state).applyJobs([
+      job('upload', 'failed')..['Upload'] = true,
+      job('download', 'failed'),
+      job('finished', 'done')..['Upload'] = true,
+    ]);
+    state.update(() {
+      state.transferView = true;
+      state.jobFilter = '失败';
+    });
+    await t.pump();
+    final retry = find.widgetWithText(TextButton, '全部重试');
+    expect(retry, findsOneWidget);
+    await t.tap(retry);
+    await t.pumpAndSettle();
+    expect(fake.ops.where((op) => op == 'retryFailedUploads'), hasLength(1));
+    expect(state.jobs.map((j) => j['State']), ['queued', 'failed', 'done']);
+    expect(t.widget<TextButton>(retry).onPressed, isNull);
+  });
+
+  testWidgets('close with no transfers hides to tray without exiting', (
+    t,
+  ) async {
+    final calls = <String>[];
+    const tray = MethodChannel('wingdrive/tray');
+    t.binding.defaultBinaryMessenger.setMockMethodCallHandler(tray, (
+      call,
+    ) async {
+      calls.add(call.method);
+      return null;
+    });
+    addTearDown(
+      () =>
+          t.binding.defaultBinaryMessenger.setMockMethodCallHandler(tray, null),
+    );
+    await t.pumpWidget(
+      MaterialApp(home: Drive(createCore: Fake.new, native: true)),
+    );
+    await t.pumpAndSettle();
+    final dynamic state = t.state(find.byType(Drive));
+    state.poll.cancel();
+    state.onWindowClose();
+    await t.pump();
+    expect(calls, ['hide']);
+    expect(find.byType(Drive), findsOneWidget);
+  });
+
   testWidgets('delta updates keep other rows and recover a mismatched key', (
     t,
   ) async {

@@ -22,6 +22,7 @@ import (
 var errQueue = errors.New("queue storage unavailable")
 var errRunning = errors.New("active transfers")
 var errDuplicate = errors.New("duplicate destination")
+var errLocalUploadMissing = errors.New("local upload source missing")
 
 type transferSpec struct {
 	Dir                     bool
@@ -47,6 +48,7 @@ type transfer struct {
 	BackupFolder, BackupIdentity string           `json:",omitempty"`
 	BackupID                     string           `json:",omitempty"`
 	observed, replace            fs.FileInfo
+	ReceiptPending               bool `json:",omitempty"`
 	KeepBoth                     bool `json:",omitempty"`
 	sent                         int64
 	transferView
@@ -382,6 +384,8 @@ func (q *transferQueue) command(r request) error {
 			}
 		}
 		return q.save()
+	case "retryFailedUploads":
+		return q.retryFailedUploads()
 	case "enqueue":
 		return q.enqueue(r.Tasks)
 	case "clearDone":
@@ -422,6 +426,7 @@ func (q *transferQueue) command(r request) error {
 				}
 				t.Checkpoint = app.UploadCheckpoint{}
 				t.Done = 0
+				t.ReceiptPending = false
 			}
 			t.State = "queued"
 			t.Error = ""
@@ -439,6 +444,31 @@ func (q *transferQueue) command(r request) error {
 	}
 	return fs.ErrNotExist
 }
+func (q *transferQueue) retryFailedUploads() error {
+	next := slices.Clone(q.items)
+	changed := false
+	for i, t := range next {
+		if !t.Upload || t.State != "failed" || t.cancel != nil || t.BulkID != "" {
+			continue
+		}
+		copy := *t
+		copy.State, copy.Error = "queued", ""
+		copy.replace = nil
+		next[i] = &copy
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	old, wasDirty := q.items, q.dirty
+	q.items = next
+	if err := q.save(); err != nil {
+		q.items, q.dirty = old, wasDirty
+		return err
+	}
+	return nil
+}
+
 func removePart(t *transfer) error {
 	if t.Dir {
 		return nil
@@ -517,6 +547,11 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		if statErr != nil || !bulkCommitMatches(t, entry) {
 			err = errBulkReceipt
 		}
+	} else if err == nil && t.ReceiptPending {
+		entry, statErr := d.StatContext(ctx, path.Join(t.Path, t.targetName()))
+		if statErr != nil || !matchesUploadReceipt(t, entry) {
+			err = drive.ErrUploadUnconfirmed
+		}
 	} else {
 		if err == nil && t.BulkID != "" {
 			err = q.bulk.verifySource(t)
@@ -548,6 +583,7 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		q.markBackup(t)
 		t.Done = t.Size
 		t.Checkpoint = app.UploadCheckpoint{}
+		t.ReceiptPending = false
 	case t.State == "pausing":
 		t.State = "paused"
 	case errors.As(err, &conflict):
@@ -558,11 +594,42 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		}
 	default:
 		t.State = "failed"
-		t.Error = transferMessage(err)
+		if t.Upload && t.BulkID == "" && errors.Is(err, drive.ErrUploadUnconfirmed) {
+			t.ReceiptPending = true
+		}
+		t.Error = jobFailureMessage(t, err)
 	}
 	_ = q.save()
 	q.start()
 }
+func matchesUploadReceipt(t *transfer, entry drive.Entry) bool {
+	return entry != nil && !entry.IsDir() && entry.Size() == t.Size &&
+		validToken(t.Checkpoint.MD5) && strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry))
+}
+
+func localUploadError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errLocalUploadMissing
+	}
+	return err
+}
+
+func jobFailureMessage(t *transfer, err error) string {
+	if !t.Upload {
+		return transferMessage(err)
+	}
+	if errors.Is(err, errLocalUploadMissing) {
+		return "本地源文件或目录不存在"
+	}
+	if errors.Is(err, drive.ErrUploadUnconfirmed) {
+		return "文件已传输，但云端结果未确认；请先核对目标文件"
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return "云端找不到目标文件或目录；本地文件未必缺失"
+	}
+	return transferMessage(err)
+}
+
 func transferMessage(err error) string {
 	switch {
 	case errors.Is(err, errBulkReceipt):
@@ -590,7 +657,7 @@ func transferMessage(err error) string {
 func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) error {
 	info, err := os.Lstat(t.Local)
 	if err != nil {
-		return err
+		return localUploadError(err)
 	}
 	if !info.Mode().IsRegular() || info.Size() != t.Size || info.ModTime().UnixNano() != t.Modified {
 		return app.ErrSourceChanged
@@ -643,7 +710,7 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	if t.BulkID != "" {
 		file, openErr := os.Open(t.Local)
 		if openErr != nil {
-			return openErr
+			return localUploadError(openErr)
 		}
 		defer file.Close()
 		opened, statErr := file.Stat()
@@ -654,6 +721,10 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		entry, err = d.Put(ctx, dest, file, opened.Size(), options)
 	} else {
 		entry, err = d.PutFile(ctx, dest, t.Local, options)
+		var localErr *os.PathError
+		if errors.As(err, &localErr) && localErr.Path == t.Local {
+			err = localUploadError(err)
+		}
 	}
 	if err != nil {
 		return err

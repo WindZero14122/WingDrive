@@ -43,6 +43,7 @@ try {
     $dest='build/windows/x64/runner/Release'
     Copy-Item ../LICENSE "$dest/LICENSE.txt"
     Copy-Item ../core/cloud189/LICENSE "$dest/cloud189-LICENSE.txt"
+    Copy-Item ../core/cloud189/UPSTREAM.md "$dest/cloud189-UPSTREAM.txt"
     New-Item -Force -ItemType Directory ../dist | Out-Null
     Compress-Archive "$dest/*" ../dist/WingDrive-windows-x64.zip -Force
 }finally{Pop-Location}

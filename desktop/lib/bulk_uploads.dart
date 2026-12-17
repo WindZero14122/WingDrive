@@ -78,7 +78,6 @@ extension BulkUploads on _DriveState {
   }
 
   void applyBulk(List<Map> groups) {
-    final wasActive = hasActiveTransfers;
     final now = samplingClock.elapsedMilliseconds;
     final old = {for (final row in bulkJobs) row['ID']: row};
     final ids = groups.map((row) => row['ID']).toSet();
@@ -109,11 +108,6 @@ extension BulkUploads on _DriveState {
       bulkJobs = groups;
       bulkError = null;
     });
-    if (widget.native && wasActive != hasActiveTransfers) {
-      unawaited(
-        windowManager.setPreventClose(disk != null || hasActiveTransfers),
-      );
-    }
   }
 
   void upsertBulk(Map row) {
@@ -133,15 +127,13 @@ extension BulkUploads on _DriveState {
     final id = bulkRequests.putIfAbsent(target, bulkNewRequestID);
     Map? summary;
     try {
-      summary =
-          await client.call(
-                'bulkStart',
-                family: target.$1,
-                path: target.$2,
-                local: target.$3,
-                options: {'ID': id},
-              )
-              as Map;
+      summary = await client.call(
+        'bulkStart',
+        family: target.$1,
+        path: target.$2,
+        local: target.$3,
+        options: {'ID': id},
+      ) as Map;
     } catch (_) {
       // Reconcile first; a deliberate retry uses the original key.
       if (mounted &&
@@ -235,15 +227,14 @@ extension BulkUploads on _DriveState {
           if (!mounted || core != client || session != bulkSessionRevision)
             throw '当前账号已变化，请重新打开';
           return await client.call(
-                'bulkDetail',
-                options: {
-                  'ID': id,
-                  'Offset': offset,
-                  'Count': count,
-                  'StateFilter': filter,
-                },
-              )
-              as Map;
+            'bulkDetail',
+            options: {
+              'ID': id,
+              'Offset': offset,
+              'Count': count,
+              'StateFilter': filter,
+            },
+          ) as Map;
         },
         action: (key, action) async {
           if (!mounted || core != client || session != bulkSessionRevision)

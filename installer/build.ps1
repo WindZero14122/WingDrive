@@ -7,7 +7,7 @@ $archive = Get-Item -LiteralPath (Join-Path $dist 'WingDrive-windows-x64.zip')
 $stage = Join-Path $root ('.work/package-' + [guid]::NewGuid().ToString('N'))
 Expand-Archive -LiteralPath $archive.FullName -DestinationPath $stage
 foreach ($file in @('WingDrive.exe','wing-core.exe','wing-pdf.exe','flutter_windows.dll',
-    'libmpv-2.dll','data/app.so','data/icudtl.dat','LICENSE.txt','cloud189-LICENSE.txt')) {
+    'libmpv-2.dll','data/app.so','data/icudtl.dat','LICENSE.txt','cloud189-LICENSE.txt','cloud189-UPSTREAM.txt')) {
     $entry = Get-Item -LiteralPath (Join-Path $stage $file)
     if ($entry.PSIsContainer -or !$entry.Length) { throw "Missing required file: $file" }
 }

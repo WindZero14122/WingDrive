@@ -499,44 +499,51 @@ void main() {
       expect(tasks.firstWhere((j) => !j['Dir'])['Local'], r'C:\Tree\notes.txt');
     },
   );
-  testWidgets('close offers cancel, tray and pause before exit', (t) async {
-    final fake = Fake();
-    fake.tasks.add({
-      'Key': 'x',
-      'Family': '',
-      'Local': 'x',
-      'Path': 'x',
-      'Size': 100,
-      'Done': 55,
-      'State': 'running',
-      'Upload': false,
-    });
-    final messenger = t.binding.defaultBinaryMessenger;
-    for (final name in ['window_manager', 'wingdrive/tray']) {
-      final channel = MethodChannel(name);
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        fake.ops.add(call.method);
-        return null;
+  testWidgets(
+    'close hides active transfers and explicit exit offers pause or cancel',
+    (t) async {
+      final fake = Fake();
+      fake.tasks.add({
+        'Key': 'x',
+        'Family': '',
+        'Local': 'x',
+        'Path': 'x',
+        'Size': 100,
+        'Done': 55,
+        'State': 'running',
+        'Upload': false,
       });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    }
-    await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
-    await t.pumpAndSettle();
-    final dynamic state = t.state(find.byType(Drive));
-    for (final label in ['取消', '后台继续', '暂停并退出']) {
+      final messenger = t.binding.defaultBinaryMessenger;
+      for (final name in ['window_manager', 'wingdrive/tray']) {
+        final channel = MethodChannel(name);
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          fake.ops.add(call.method);
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      }
+      await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));
+      await t.pumpAndSettle();
+      final dynamic state = t.state(find.byType(Drive));
       state.onWindowClose();
       await t.pumpAndSettle();
-      await t.tap(find.text(label));
-      await t.pumpAndSettle();
-      if (label == '取消') expect(fake.ops, isNot(contains('hide')));
-      if (label != '暂停并退出') expect(fake.ops, isNot(contains('pauseAll')));
-    }
-    expect(
-      fake.ops,
-      containsAllInOrder(['hide', 'pauseAll', 'setPreventClose', 'close']),
-    );
-    expect(fake.tasks.single['State'], 'paused');
-  });
+      expect(fake.ops, contains('hide'));
+      expect(fake.ops, isNot(contains('pauseAll')));
+      expect(fake.tasks.single['State'], 'running');
+      for (final label in ['取消', '暂停并退出']) {
+        unawaited(Transfers(state).handleClose());
+        await t.pumpAndSettle();
+        await t.tap(find.text(label));
+        await t.pumpAndSettle();
+        if (label == '取消') expect(fake.ops, isNot(contains('pauseAll')));
+      }
+      expect(
+        fake.ops,
+        containsAllInOrder(['hide', 'pauseAll', 'setPreventClose', 'close']),
+      );
+      expect(fake.tasks.single['State'], 'paused');
+    },
+  );
   testWidgets('transfer settings save chosen concurrency and rate', (t) async {
     final fake = Fake();
     await t.pumpWidget(MaterialApp(home: Drive(createCore: () => fake)));

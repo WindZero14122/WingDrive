@@ -1,3 +1,5 @@
+// Modified by WingDrive from gowsp/cloud189. See UPSTREAM.md and LICENSE.
+
 package drive
 
 import (

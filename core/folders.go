@@ -225,7 +225,7 @@ func (q *transferQueue) prepareFolder(ctx context.Context, d *drive.FS, t *trans
 		return nil
 	}
 	if err := localParents(t, false); err != nil {
-		return err
+		return localUploadError(err)
 	}
 	target := t.Path
 	if t.Dir {

@@ -1,3 +1,5 @@
+// Modified by WingDrive from gowsp/cloud189. See UPSTREAM.md and LICENSE.
+
 package drive
 
 import (
@@ -171,6 +173,28 @@ func TestFSErrorsIncludeOperationAndPath(t *testing.T) {
 		if !errors.As(err, &pathErr) || pathErr.Op != check.op {
 			t.Errorf("error = %v, want PathError operation %q", err, check.op)
 		}
+	}
+}
+
+type invisibleCommitBackend struct {
+	*memoryBackend
+	writes int
+}
+
+func (b *invisibleCommitBackend) Put(_ context.Context, _ Entry, _ string, _ io.Reader, _ int64, _ PutOptions) error {
+	b.writes++
+	return nil
+}
+
+func TestPutDistinguishesCloudReadbackAfterSuccessfulCommit(t *testing.T) {
+	ctx := context.Background()
+	backend := &invisibleCommitBackend{memoryBackend: newMemoryBackend()}
+	f := New(backend)
+	if _, err := f.Put(ctx, "file.txt", strings.NewReader("a"), 1, PutOptions{Exclusive: true}); !errors.Is(err, ErrUploadUnconfirmed) || !errors.Is(err, fs.ErrNotExist) || backend.writes != 1 {
+		t.Fatalf("write/readback: writes=%d, err=%v", backend.writes, err)
+	}
+	if _, err := f.Put(ctx, "absent/file.txt", strings.NewReader("a"), 1, PutOptions{Exclusive: true}); !errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUploadUnconfirmed) || backend.writes != 1 {
+		t.Fatalf("missing parent: writes=%d, err=%v", backend.writes, err)
 	}
 }
 

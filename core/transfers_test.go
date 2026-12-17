@@ -5,6 +5,8 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"github.com/gowsp/cloud189/pkg/app"
+	"github.com/gowsp/cloud189/pkg/drive"
 	"io"
 	"io/fs"
 	"os"
@@ -14,6 +16,61 @@ import (
 	"testing"
 	"time"
 )
+
+func TestRetryFailedUploadsPreservesCheckpointsAndOtherTasks(t *testing.T) {
+	makeJob := func(key, state string, upload bool) *transfer {
+		return &transfer{
+			transferView: transferView{
+				transferSpec: transferSpec{Upload: upload, Local: filepath.Join(t.TempDir(), key), Path: ".", Size: 100},
+				Key:          strings.Repeat(key, 32), State: state, Error: "old", Done: 42,
+			},
+			Checkpoint: app.UploadCheckpoint{UploadID: "checkpoint", Parts: 1},
+		}
+	}
+	failed := makeJob("a", "failed", true)
+	failed.ReceiptPending = true
+	bulk := makeJob("b", "failed", true)
+	bulk.BulkID = strings.Repeat("b", 32)
+	other := []*transfer{makeJob("c", "failed", false), makeJob("d", "done", true), makeJob("e", "paused", true), makeJob("f", "conflict", true), bulk}
+	all := append([]*transfer{failed}, other...)
+
+	q := &transferQueue{items: all, file: filepath.Join(t.TempDir(), "missing", "queue.dpapi")}
+	if err := q.command(request{Op: "retryFailedUploads"}); !errors.Is(err, errQueue) || q.items[0] != failed || failed.State != "failed" {
+		t.Fatal("failed persistence changed the live queue", err)
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	q.file = filepath.Join(t.TempDir(), "queue.dpapi")
+	if err := q.command(request{Op: "retryFailedUploads"}); err != nil {
+		t.Fatal(err)
+	}
+	got := q.items[0]
+	if got.State != "queued" || got.Error != "" || got.Key != failed.Key || got.Done != failed.Done || got.Checkpoint != failed.Checkpoint || !got.ReceiptPending {
+		t.Fatalf("wrong retried task: %+v", got.transferView)
+	}
+	for i, old := range other {
+		if q.items[i+1] != old {
+			t.Fatalf("unrelated task %s was changed", old.Key)
+		}
+	}
+	if err := q.command(request{Op: "retryFailedUploads"}); err != nil || q.items[0] != got {
+		t.Fatalf("repeat queued a duplicate: %v", err)
+	}
+}
+
+func TestUploadMissingMessagesDistinguishLocalAndCloud(t *testing.T) {
+	item := &transfer{transferView: transferView{transferSpec: transferSpec{Upload: true}}}
+	if got := jobFailureMessage(item, localUploadError(fs.ErrNotExist)); !strings.Contains(got, "本地源文件") {
+		t.Fatal(got)
+	}
+	if got := jobFailureMessage(item, fs.ErrNotExist); !strings.HasPrefix(got, "云端") {
+		t.Fatal(got)
+	}
+	if got := jobFailureMessage(item, fmt.Errorf("%w: %w", drive.ErrUploadUnconfirmed, fs.ErrNotExist)); !strings.Contains(got, "云端结果未确认") {
+		t.Fatal(got)
+	}
+}
 
 func TestFoldTarget(t *testing.T) {
 	for _, a := range []string{"K", "k", "K", "Σ", "σ", "ς", "I", "ı", "资料", "资料A", "资料a"} {

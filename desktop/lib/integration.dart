@@ -10,9 +10,8 @@ bool validUploadPath(String path) =>
         .every(
           (part) =>
               part.isNotEmpty &&
-              !RegExp(
-                r'[<>:"/|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]|[. ]$',
-              ).hasMatch(part),
+              !RegExp(r'[<>:"/|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]|[. ]$')
+                  .hasMatch(part),
         );
 
 extension WindowsIntegration on _DriveState {
@@ -20,7 +19,6 @@ extension WindowsIntegration on _DriveState {
     await core!.call('unmount');
     if (!mounted) return;
     update(() => disk = null);
-    if (widget.native) await windowManager.setPreventClose(hasActiveTransfers);
   }
 
   Future<void> diskSettings() async {
@@ -85,17 +83,14 @@ extension WindowsIntegration on _DriveState {
       await disconnectDrive();
       return;
     }
-    final mapped =
-        await core!.call(
-              'mount',
-              family: space,
-              path: folder,
-              options: {'ID': letter},
-            )
-            as Map;
+    final mapped = await core!.call(
+      'mount',
+      family: space,
+      path: folder,
+      options: {'ID': letter},
+    ) as Map;
     if (!mounted) return;
     update(() => disk = mapped);
-    if (widget.native) await windowManager.setPreventClose(true);
     if (mounted) notice('已挂载到 $letter:');
   }
 

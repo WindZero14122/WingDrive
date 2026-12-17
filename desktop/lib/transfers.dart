@@ -110,6 +110,14 @@ extension Transfers on _DriveState {
     return '   ${sizeText(speed)}/s${seconds > 0 ? '   剩余 $eta' : ''}';
   }
 
+  Future<void> hideToTray() async {
+    try {
+      await const MethodChannel('wingdrive/tray').invokeMethod<void>('hide');
+    } catch (_) {
+      if (mounted) notice('无法隐藏到托盘，窗口保持打开');
+    }
+  }
+
   Future<void> handleClose() async {
     if (closing) return;
     if (busy && signed) {
@@ -119,35 +127,24 @@ extension Transfers on _DriveState {
     closing = true;
     try {
       if (hasActiveTransfers) {
-        final background = await showDialog<bool>(
+        final exit = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
             title: const Text('仍有任务正在传输'),
-            content: const Text('后台继续时，可从系统托盘打开传输中心。暂停退出后，重启可手动继续。'),
+            content: const Text('退出会先暂停正在传输的任务，下次打开可手动继续。'),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx),
                 child: const Text('取消'),
               ),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('暂停并退出'),
-              ),
               FilledButton(
                 onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('后台继续'),
+                child: const Text('暂停并退出'),
               ),
             ],
           ),
         );
-        if (!mounted || background == null) return;
-        if (background) {
-          update(() => transferView = true);
-          await const MethodChannel(
-            'wingdrive/tray',
-          ).invokeMethod<void>('hide');
-          return;
-        }
+        if (!mounted || exit != true) return;
         update(() {
           busy = true;
           activity = '正在保存传输进度';
@@ -169,7 +166,12 @@ extension Transfers on _DriveState {
       if (mounted && disk != null) await disconnectDrive();
       if (mounted) {
         await windowManager.setPreventClose(false);
-        await windowManager.close();
+        try {
+          await windowManager.close();
+        } catch (_) {
+          await windowManager.setPreventClose(true);
+          rethrow;
+        }
       }
     } catch (e) {
       if (mounted) notice(e is String ? e : '无法退出，请稍后重试');
@@ -262,13 +264,6 @@ extension Transfers on _DriveState {
   void applyJobs(List result, {bool initial = false, String cursor = ''}) {
     jobCursor = cursor;
     final updated = result.cast<Map>();
-    if (widget.native && jobs.any(activeJob) != updated.any(activeJob)) {
-      unawaited(
-        windowManager.setPreventClose(
-          disk != null || updated.any(activeJob) || bulkJobs.any(activeBulk),
-        ),
-      );
-    }
     final now = samplingClock.elapsedMilliseconds;
     final running = {
       for (final j in updated)
@@ -711,6 +706,28 @@ extension Transfers on _DriveState {
             ),
           ),
         ),
+        if (jobFilter == '失败')
+          Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Tooltip(
+                message: '重试所有失败的普通上传，保留已有断点',
+                child: TextButton.icon(
+                  onPressed:
+                      busy ||
+                          !jobs.any(
+                            (j) =>
+                                j['Upload'] == true && j['State'] == 'failed',
+                          )
+                      ? null
+                      : () => taskAction('retryFailedUploads'),
+                  icon: const Icon(Icons.replay),
+                  label: const Text('全部重试'),
+                ),
+              ),
+            ),
+          ),
         const Divider(height: 1),
         if (bulkError != null)
           ListTile(

@@ -1,3 +1,5 @@
+// Modified by WingDrive from gowsp/cloud189. See UPSTREAM.md and LICENSE.
+
 package drive
 
 import (
@@ -148,6 +150,8 @@ func (f *FS) Usage(ctx context.Context, name string) (Usage, error) {
 	return f.backend.Usage(ctx, fileInfo)
 }
 
+var ErrUploadUnconfirmed = fmt.Errorf("upload committed but cloud result could not be confirmed")
+
 func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, options PutOptions) (Entry, error) {
 	if err := validName("put", name); err != nil {
 		return nil, err
@@ -175,7 +179,11 @@ func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, opti
 		return nil, err
 	}
 	f.invalidate(parent)
-	return f.statContext(ctx, name)
+	entry, err := f.statContext(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUploadUnconfirmed, err)
+	}
+	return entry, nil
 }
 
 func (f *FS) PutFile(ctx context.Context, name, localPath string, options PutOptions) (Entry, error) {

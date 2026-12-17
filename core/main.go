@@ -373,7 +373,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		}
 		return nil, openLocal(name, reveal)
 	case "backups", "addBackup", "scanBackup", "pauseBackup", "resumeBackup", "removeBackup", "reverseSync",
-		"jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "limits", "setLimits", "keepBoth", "skip", "replace", "bulkStart", "bulkList", "bulkDetail", "bulkPause", "bulkResume", "bulkItem", "bulkDiscard":
+		"jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "retryFailedUploads", "limits", "setLimits", "keepBoth", "skip", "replace", "bulkStart", "bulkList", "bulkDetail", "bulkPause", "bulkResume", "bulkItem", "bulkDiscard":
 		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {

@@ -25,7 +25,7 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
-  bool temporary_icon_ = false;
+  bool tray_icon_ = false;
   std::deque<std::string> uploads_;
   // The project to run.
   flutter::DartProject project_;
