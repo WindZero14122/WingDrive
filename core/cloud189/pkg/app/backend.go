@@ -54,6 +54,13 @@ func (b *familyBackend) Stat(ctx context.Context, name string) (drive.Entry, err
 	return b.family.Stat(ctx, "/"+name)
 }
 
+func (b *familyBackend) StatChild(ctx context.Context, parent drive.Entry, leaf string) (drive.Entry, error) {
+	if err := b.family.ensure(ctx); err != nil {
+		return nil, err
+	}
+	return b.family.findChild(ctx, parent, leaf)
+}
+
 func (b *personalBackend) List(ctx context.Context, parent drive.Entry, kind drive.FileType) ([]drive.Entry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

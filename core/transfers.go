@@ -635,6 +635,8 @@ func transferMessage(err error) string {
 	switch {
 	case errors.Is(err, errBulkReceipt):
 		return "上传结果尚无法确认；重试只核对云端，不会重传。"
+	case errors.Is(err, drive.ErrUploadParentChanged):
+		return "云端目标目录已变化，未提交上传。请重新选择目标目录。"
 	case errors.Is(err, errBackupRoot):
 		return "备份源目录已变化，未上传"
 	case errors.Is(err, errUnsafeTree):
@@ -674,7 +676,11 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		}
 		t.replace = entry
 	}
+	var parentID string
 	check := func() error { return t.checkTarget(d.StatContext(ctx, dest)) }
+	if t.BulkID != "" && t.Family != "" {
+		check = func() error { return t.checkFamilyUploadTarget(ctx, d, dest, &parentID) }
+	}
 	if err := check(); err != nil {
 		return err
 	}
@@ -706,7 +712,7 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	ctx = app.WrapUploadBody(ctx, func(r io.Reader) io.Reader {
 		return q.uploadBodyReader(ctx, t, r)
 	})
-	options := drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil}
+	options := drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil, ParentID: parentID}
 	var entry drive.Entry
 	if t.BulkID != "" {
 		file, openErr := os.Open(t.Local)

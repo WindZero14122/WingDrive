@@ -15,6 +15,40 @@ func (f *FS) StatContext(ctx context.Context, name string) (Entry, error) {
 	return f.statContext(ctx, name)
 }
 
+// ObserveTarget resolves the canonical parent and the current leaf together.
+// If the leaf is absent, it returns the observed parent with fs.ErrNotExist.
+// No cached listing is used, so callers can repeat it just before a write.
+func (f *FS) ObserveTarget(ctx context.Context, name string) (Entry, Entry, error) {
+	if err := validName("stat", name); err != nil {
+		return nil, nil, err
+	}
+	if name == "." {
+		return nil, nil, pathError("stat", name, fs.ErrInvalid)
+	}
+	parentPath, leaf := splitName(name)
+	parent, err := f.statContext(ctx, parentPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !parent.IsDir() || parent.ID() == "" {
+		return nil, nil, pathError("stat", name, ErrUploadParentChanged)
+	}
+	child, err := f.statTargetChild(ctx, parent, name, leaf)
+	return parent, child, err
+}
+
+func (f *FS) statTargetChild(ctx context.Context, parent Entry, fullName, leaf string) (Entry, error) {
+	// Backends that can address children by their parent's identity avoid
+	// resolving the same ancestor chain a second time within this observation.
+	if scoped, ok := f.backend.(interface {
+		StatChild(context.Context, Entry, string) (Entry, error)
+	}); ok {
+		child, err := scoped.StatChild(ctx, parent, leaf)
+		return child, pathError("stat", fullName, err)
+	}
+	return f.statContext(ctx, fullName)
+}
+
 func (f *FS) resolveContext(ctx context.Context, names ...string) ([]Entry, error) {
 	files := make([]Entry, 0, len(names))
 	for _, name := range names {

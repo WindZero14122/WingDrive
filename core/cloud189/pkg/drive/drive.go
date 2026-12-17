@@ -151,6 +151,7 @@ func (f *FS) Usage(ctx context.Context, name string) (Usage, error) {
 }
 
 var ErrUploadUnconfirmed = fmt.Errorf("upload committed but cloud result could not be confirmed")
+var ErrUploadParentChanged = errors.New("upload destination parent changed")
 
 func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, options PutOptions) (Entry, error) {
 	if err := validName("put", name); err != nil {
@@ -159,9 +160,21 @@ func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, opti
 	parentName, base := splitName(name)
 	parent, err := f.statContext(ctx, parentName)
 	if err != nil {
+		if options.ParentID != "" && errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrUploadParentChanged
+		}
 		return nil, err
 	}
-	if existing, statErr := f.statContext(ctx, name); statErr == nil && !options.Overwrite {
+	if options.ParentID != "" && (!parent.IsDir() || parent.ID() != options.ParentID) {
+		return nil, ErrUploadParentChanged
+	}
+	stat := func() (Entry, error) {
+		if options.ParentID != "" {
+			return f.statTargetChild(ctx, parent, name, base)
+		}
+		return f.statContext(ctx, name)
+	}
+	if existing, statErr := stat(); statErr == nil && !options.Overwrite {
 		if options.Exclusive {
 			return nil, fs.ErrExist
 		}
@@ -203,6 +216,9 @@ func (f *FS) PutFile(ctx context.Context, name, localPath string, options PutOpt
 }
 
 func (f *FS) PutDigest(ctx context.Context, name string, size int64, digest Digest, options PutOptions) (Entry, error) {
+	if options.ParentID != "" {
+		return nil, fs.ErrInvalid // This path does not implement the guarded upload protocol.
+	}
 	if err := validName("put", name); err != nil {
 		return nil, err
 	}

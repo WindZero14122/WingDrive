@@ -58,6 +58,33 @@ func (t *transfer) checkTarget(info fs.FileInfo, err error) error {
 	return &collision{info}
 }
 
+type uploadTargetObserver interface {
+	ObserveTarget(context.Context, string) (drive.Entry, drive.Entry, error)
+}
+
+// Bind this attempt to the folder first resolved at the canonical destination.
+// A folder move/replacement must fail closed even when the new leaf is absent.
+func (t *transfer) checkFamilyUploadTarget(ctx context.Context, d uploadTargetObserver, dest string, parentID *string) error {
+	parent, item, err := d.ObserveTarget(ctx, dest)
+	if parent == nil {
+		if *parentID != "" && errors.Is(err, fs.ErrNotExist) {
+			return drive.ErrUploadParentChanged
+		}
+		if err != nil {
+			return err
+		}
+		return drive.ErrUploadParentChanged
+	}
+	if !parent.IsDir() || parent.ID() == "" || (*parentID != "" && *parentID != parent.ID()) {
+		return drive.ErrUploadParentChanged
+	}
+	if err := t.checkTarget(item, err); err != nil {
+		return err
+	}
+	*parentID = parent.ID()
+	return nil
+}
+
 func contentMD5(info fs.FileInfo) string {
 	if hash, ok := info.(interface{ ContentMD5() string }); ok {
 		return hash.ContentMD5()

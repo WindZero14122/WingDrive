@@ -39,6 +39,9 @@ type Usage struct {
 type PutOptions struct {
 	Overwrite bool
 	Exclusive bool
+	// ParentID binds an upload to an already observed canonical destination.
+	// It does not replace the caller's fresh pre-commit guard.
+	ParentID string
 }
 
 // ConflictPolicy controls duplicate-name resolution for copy and move.
