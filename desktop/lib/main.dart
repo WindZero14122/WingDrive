@@ -15,6 +15,8 @@ import 'dart:math' show max, Random;
 import 'dart:io'
     show Directory, FileSystemEntity, FileSystemEntityType, FileSystemEvent;
 
+import 'transfer_speed.dart';
+
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:flutter/services.dart';
@@ -111,12 +113,14 @@ class Drive extends StatefulWidget {
     this.preferences,
     this.uploadPath,
     this.pickDirectory = getDirectoryPath,
+    this.elapsedMs,
   });
   final Future<String?> Function({String? confirmButtonText}) pickDirectory;
   final bool native;
   final WindowPreferences? preferences;
   final String? uploadPath;
   final Core Function() createCore;
+  final int Function()? elapsedMs;
   @override
   State<Drive> createState() => _DriveState();
 }
@@ -160,7 +164,12 @@ class _DriveState extends State<Drive> with WindowListener {
   final batchIssues = <String>{};
   bool batchCompleted = false;
   final samplingClock = Stopwatch()..start();
+  int get currentElapsedMs =>
+      widget.elapsedMs?.call() ?? samplingClock.elapsedMilliseconds;
   final samples = <String, (int, int, int)>{};
+  final uploadSpeed = TransferSpeedMeter();
+  final downloadSpeed = TransferSpeedMeter();
+  final bulkByteSpeeds = <String, TransferSpeedMeter>{};
   bool transferView = false;
   String jobFilter = '全部';
   String? jobError;
@@ -292,12 +301,15 @@ class _DriveState extends State<Drive> with WindowListener {
     bulkSessionRevision++;
     bulkRequests.clear();
     bulkSamples.clear();
+    bulkByteSpeeds.clear();
     lastBulkPoll = -1500;
     bulkError = null;
     jobCursor = '';
     batchIssues.clear();
     batchCompleted = false;
     samples.clear();
+    uploadSpeed.reset();
+    downloadSpeed.reset();
     transferView = false;
     jobFilter = '全部';
     jobError = null;

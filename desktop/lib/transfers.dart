@@ -264,7 +264,7 @@ extension Transfers on _DriveState {
   void applyJobs(List result, {bool initial = false, String cursor = ''}) {
     jobCursor = cursor;
     final updated = result.cast<Map>();
-    final now = samplingClock.elapsedMilliseconds;
+    final now = currentElapsedMs;
     final running = {
       for (final j in updated)
         if (j['State'] == 'running') j['Key'] as String: j['Done'] as int,
@@ -355,8 +355,18 @@ extension Transfers on _DriveState {
     });
   }
 
+  bool recordTransferSpeeds(Map result, int now) {
+    var changed = false;
+    final up = parseCumulativeBytes(result, 'UploadBytes');
+    if (up != null && uploadSpeed.record(up, now)) changed = true;
+    final down = parseCumulativeBytes(result, 'DownloadBytes');
+    if (down != null && downloadSpeed.record(down, now)) changed = true;
+    return changed;
+  }
+
   Future<void> pollJobs({bool initial = false}) async {
     final c = core;
+    final session = bulkSessionRevision;
     if (c == null || !mounted || !signed) return;
     if (!initial) {
       if (closing ||
@@ -371,18 +381,26 @@ extension Transfers on _DriveState {
         await run('正在刷新文件', () => load(family, path));
         return;
       }
-      if (!jobs.any(activeJob)) return;
+      if (!jobs.any(activeJob) && !(transferView && bulkJobs.any(activeBulk))) {
+        final uploadChanged = uploadSpeed.markIdle();
+        final downloadChanged = downloadSpeed.markIdle();
+        if (transferView && (uploadChanged || downloadChanged)) update(() {});
+        return;
+      }
     }
     try {
       final result = await c.call(
         'jobs',
         options: {'Delta': true, 'Cursor': jobCursor},
       );
-      if (!mounted || core != c) return;
+      if (!mounted || core != c || session != bulkSessionRevision) return;
       if (result is List) {
         applyJobs(result, initial: initial);
         return;
       }
+      if (result is! Map) throw '无法读取传输记录';
+      final now = currentElapsedMs;
+      final speedChanged = recordTransferSpeeds(result, now);
       final String cursor = result['Cursor'];
       if (result['Full'] != null) {
         applyJobs(result['Full'], initial: initial, cursor: cursor);
@@ -393,8 +411,7 @@ extension Transfers on _DriveState {
       final changes = result['Changes'] as List? ?? [];
       if (changes.isEmpty) {
         if (cursor != jobCursor) throw '传输进度已变化，正在重新读取';
-        final now = samplingClock.elapsedMilliseconds;
-        var redraw = jobError != null;
+        var redraw = jobError != null || speedChanged;
         samples.updateAll((key, sample) {
           if (now - sample.$1 < 500) return sample;
           if (sample.$3 != 0) redraw = true;
@@ -413,7 +430,7 @@ extension Transfers on _DriveState {
       }
       applyJobs(next, cursor: cursor);
     } catch (e) {
-      if (mounted && core == c) {
+      if (mounted && core == c && session == bulkSessionRevision) {
         jobCursor = '';
         update(() => jobError = e is String ? e : '无法读取传输记录');
       }
@@ -669,6 +686,37 @@ extension Transfers on _DriveState {
               icon: const Icon(Icons.clear_all),
             ),
           ],
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Wrap(
+              spacing: 16,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final entry in [
+                  (Icons.upload_outlined, '上传', uploadSpeed.mbPerSec),
+                  (Icons.download_outlined, '下载', downloadSpeed.mbPerSec),
+                ])
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(entry.$1, size: 15, color: colors.onSurfaceVariant),
+                      const SizedBox(width: 4),
+                      Text(
+                        '${entry.$2} ${formatTransferSpeed(entry.$3)}',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
         ),
         Align(
           alignment: Alignment.centerLeft,

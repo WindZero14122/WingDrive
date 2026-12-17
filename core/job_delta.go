@@ -11,10 +11,11 @@ type jobChange struct {
 }
 
 type jobDelta struct {
-	Cursor  string
-	Count   int
-	Full    *[]transferView `json:",omitempty"`
-	Changes []jobChange     `json:",omitempty"`
+	Cursor                     string
+	Count                      int
+	UploadBytes, DownloadBytes int64
+	Full                       *[]transferView `json:",omitempty"`
+	Changes                    []jobChange     `json:",omitempty"`
 }
 
 func (t *transfer) view() transferView {
@@ -31,7 +32,7 @@ func (t *transfer) view() transferView {
 func (q *transferQueue) jobReply(r request) any {
 	delta := r.Op == "jobs" && r.Delta
 	items := visibleJobs(q.items)
-	result := jobDelta{Count: len(items)}
+	result := jobDelta{Count: len(items), UploadBytes: q.traffic.upload, DownloadBytes: q.traffic.download}
 	reset := !delta || q.cursor == "" || r.Cursor != q.cursor || len(q.previous) != len(items)
 	if !reset {
 		for i, t := range items {

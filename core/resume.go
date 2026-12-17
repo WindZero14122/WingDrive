@@ -39,7 +39,7 @@ func (q *transferQueue) download(ctx context.Context, d *drive.FS, t *transfer) 
 		return struct {
 			io.Reader
 			io.Closer
-		}{pacedReader{ctx, &q.down, src, nil}, src}, nil
+		}{q.downloadBodyReader(ctx, src), src}, nil
 	}, func(n int64) { q.mu.Lock(); t.Done = n; q.mu.Unlock() })
 }
 

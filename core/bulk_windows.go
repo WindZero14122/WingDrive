@@ -36,6 +36,7 @@ type bulkSummary struct {
 	ID, Name, Local, Family, Path, State, Error     string
 	Scanned, Total, Done, Failed, Conflict, Skipped int
 	ScanLimit                                       int
+	UploadBytes                                     int64
 }
 
 type bulkDetails struct {
@@ -394,6 +395,7 @@ func (b *bulkWindows) summary(g bulkGroup) (bulkSummary, error) {
 	}
 	r.ID, r.Local, r.Family, r.Path, r.Name, r.Error = g.ID, g.Local, g.Family, g.Path, filepath.Base(g.Local), g.Error
 	r.ScanLimit = g.ScanLimit
+	r.UploadBytes = b.q.traffic.bulkUpload[g.ID]
 	switch {
 	case b.storeErr != nil:
 		r.State, r.Error = "failed", "无法保存批量清单，已暂停提交。"
@@ -649,6 +651,7 @@ func (b *bulkWindows) discardGroup(g bulkGroup) error {
 	}
 	delete(b.groups, g.ID)
 	delete(b.stats, g.ID)
+	delete(b.q.traffic.bulkUpload, g.ID)
 	if b.storeErr != nil {
 		b.storeErr = nil
 	}

@@ -504,3 +504,30 @@ func TestBulkLimitStopsScanningButDrainsAdmittedRows(t *testing.T) {
 	}
 	closeBulk(t, b)
 }
+
+func TestBulkSummaryTrafficDoesNotPersistOrAffectCounts(t *testing.T) {
+	q, b := testBulkQueue(t)
+	g := bulkFixtureGroup(t, b)
+	row := bulkFixtureRow(g, 0)
+	if err := b.insertBatch(g, []*transfer{row}); err != nil {
+		t.Fatal(err)
+	}
+	body := q.uploadBodyReader(q.ctx, row, strings.NewReader("sample"))
+	buf := make([]byte, 6)
+	if n, err := body.Read(buf); n != len(buf) || err != nil {
+		t.Fatalf("read = %d, %v", n, err)
+	}
+	stats, err := b.summary(g)
+	if err != nil || stats.UploadBytes != 6 || stats.Total != 1 || stats.Done != 0 {
+		t.Fatalf("stats %+v: %v", stats, err)
+	}
+	if err := q.save(); err != nil {
+		t.Fatal(err)
+	}
+	_, b = reopenBulk(t, b)
+	stats, err = b.summary(g)
+	if err != nil || stats.UploadBytes != 0 || stats.Total != 1 || stats.Done != 0 {
+		t.Fatalf("stats on new helper %+v: %v", stats, err)
+	}
+	closeBulk(t, b)
+}

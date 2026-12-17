@@ -50,7 +50,7 @@ extension BulkUploads on _DriveState {
     final client = core;
     final session = bulkSessionRevision;
     if (client == null || !mounted || !signed) return;
-    final now = samplingClock.elapsedMilliseconds;
+    final now = currentElapsedMs;
     if (!initial &&
         (closing ||
             busy ||
@@ -78,10 +78,11 @@ extension BulkUploads on _DriveState {
   }
 
   void applyBulk(List<Map> groups) {
-    final now = samplingClock.elapsedMilliseconds;
+    final now = currentElapsedMs;
     final old = {for (final row in bulkJobs) row['ID']: row};
     final ids = groups.map((row) => row['ID']).toSet();
     bulkSamples.removeWhere((id, _) => !ids.contains(id));
+    bulkByteSpeeds.removeWhere((id, _) => !ids.contains(id));
     for (final row in groups) {
       final id = row['ID'] as String;
       if (row['State'] == 'done' &&
@@ -102,6 +103,17 @@ extension BulkUploads on _DriveState {
           count,
           (count - prev.$2) * 1000 / (now - prev.$1),
         );
+      }
+      final uploadBytes = parseCumulativeBytes(row, 'UploadBytes');
+      if (uploadBytes != null) {
+        final meter = bulkByteSpeeds.putIfAbsent(id, TransferSpeedMeter.new);
+        if (!activeBulk(row)) {
+          meter.rebaseline(uploadBytes, now);
+        } else {
+          meter.record(uploadBytes, now);
+        }
+      } else if (!activeBulk(row)) {
+        bulkByteSpeeds[id]?.markIdle();
       }
     }
     update(() {
@@ -127,13 +139,15 @@ extension BulkUploads on _DriveState {
     final id = bulkRequests.putIfAbsent(target, bulkNewRequestID);
     Map? summary;
     try {
-      summary = await client.call(
-        'bulkStart',
-        family: target.$1,
-        path: target.$2,
-        local: target.$3,
-        options: {'ID': id},
-      ) as Map;
+      summary =
+          await client.call(
+                'bulkStart',
+                family: target.$1,
+                path: target.$2,
+                local: target.$3,
+                options: {'ID': id},
+              )
+              as Map;
     } catch (_) {
       // Reconcile first; a deliberate retry uses the original key.
       if (mounted &&
@@ -227,14 +241,15 @@ extension BulkUploads on _DriveState {
           if (!mounted || core != client || session != bulkSessionRevision)
             throw '当前账号已变化，请重新打开';
           return await client.call(
-            'bulkDetail',
-            options: {
-              'ID': id,
-              'Offset': offset,
-              'Count': count,
-              'StateFilter': filter,
-            },
-          ) as Map;
+                'bulkDetail',
+                options: {
+                  'ID': id,
+                  'Offset': offset,
+                  'Count': count,
+                  'StateFilter': filter,
+                },
+              )
+              as Map;
         },
         action: (key, action) async {
           if (!mounted || core != client || session != bulkSessionRevision)
@@ -253,6 +268,7 @@ extension BulkUploads on _DriveState {
     final total = bulkCount(row, 'Total'), done = bulkCount(row, 'Done');
     final skipped = bulkCount(row, 'Skipped'),
         rate = bulkSamples[row['ID']]?.$3 ?? 0;
+    final byteSpeed = bulkByteSpeeds[row['ID']]?.mbPerSec;
     final state = row['State'];
     final remote = row['Path'] as String? ?? '.';
     final location =
@@ -312,6 +328,13 @@ extension BulkUploads on _DriveState {
               Text('待处理 ${bulkCount(row, 'Conflict')}'),
             if (state == 'running' && rate > 0)
               Text('${rate.toStringAsFixed(1)} 项/秒'),
+            if (state == 'running' && byteSpeed != null)
+              Text(
+                formatTransferSpeed(byteSpeed),
+                style: const TextStyle(
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
           ],
         ),
         if ((row['Error'] as String?)?.isNotEmpty == true)

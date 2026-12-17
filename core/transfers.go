@@ -67,6 +67,7 @@ type transferQueue struct {
 	mkdir       sync.Mutex
 	limits      limits
 	up, down    pacer
+	traffic     transferTraffic
 	lock        *os.File
 	mu          sync.Mutex
 	file        string
@@ -703,7 +704,7 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		return q.save()
 	})
 	ctx = app.WrapUploadBody(ctx, func(r io.Reader) io.Reader {
-		return pacedReader{ctx, &q.up, r, func(n int) { q.mu.Lock(); t.sent += int64(n); q.mu.Unlock() }}
+		return q.uploadBodyReader(ctx, t, r)
 	})
 	options := drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil}
 	var entry drive.Entry
