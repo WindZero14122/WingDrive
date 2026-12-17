@@ -207,7 +207,12 @@ func localParents(t *transfer, create bool) error {
 	return nil
 }
 
-func (q *transferQueue) prepareFolder(ctx context.Context, d *drive.FS, t *transfer) error {
+type folderPreparer interface {
+	StatContext(context.Context, string) (drive.Entry, error)
+	Mkdir(context.Context, string, fs.FileMode) error
+}
+
+func (q *transferQueue) prepareFolder(ctx context.Context, d folderPreparer, t *transfer) error {
 	if t.Root == "" {
 		return nil
 	}
@@ -231,17 +236,17 @@ func (q *transferQueue) prepareFolder(ctx context.Context, d *drive.FS, t *trans
 	if t.Dir {
 		target = path.Join(target, filepath.Base(t.Local))
 	}
-	// Siblings may share missing parents. Only serialize directory creation.
+	// A family's remote directory lookup can paginate at every path level.
+	// Let existing paths resolve independently. A miss is not proof after
+	// taking the creation lock: a sibling may have created the folder.
+	if t.Family != "" {
+		if err := checkUploadFolder(ctx, d, target); !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
 	q.mkdir.Lock()
 	defer q.mkdir.Unlock()
-	entry, err := d.StatContext(ctx, target)
-	if err == nil {
-		if !entry.IsDir() {
-			return fs.ErrExist
-		}
-		return nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
+	if err := checkUploadFolder(ctx, d, target); !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	base, err := d.StatContext(ctx, t.Base)
@@ -252,4 +257,15 @@ func (q *transferQueue) prepareFolder(ctx context.Context, d *drive.FS, t *trans
 		return drive.ErrChanged
 	}
 	return d.Mkdir(ctx, target, 0755)
+}
+
+func checkUploadFolder(ctx context.Context, d folderPreparer, target string) error {
+	entry, err := d.StatContext(ctx, target)
+	if err != nil {
+		return err
+	}
+	if !entry.IsDir() {
+		return fs.ErrExist
+	}
+	return nil
 }

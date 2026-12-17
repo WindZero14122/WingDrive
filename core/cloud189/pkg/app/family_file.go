@@ -43,7 +43,24 @@ func (f *familyAPI) List(ctx context.Context, parent pkg.Entry, fileType pkg.Fil
 	return f.list(ctx, parent, fileType, 1)
 }
 
+const familyListPageSize = 200
+
 func (f *familyAPI) list(ctx context.Context, parent pkg.Entry, fileType pkg.FileType, page int) ([]pkg.Entry, error) {
+	var all []pkg.Entry
+	for {
+		entries, more, err := f.listPage(ctx, parent, fileType, page)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, entries...)
+		if !more {
+			return all, nil
+		}
+		page++
+	}
+}
+
+func (f *familyAPI) listPage(ctx context.Context, parent pkg.Entry, fileType pkg.FileType, page int) ([]pkg.Entry, bool, error) {
 	params := url.Values{
 		"familyId":   {f.id()},
 		"fileType":   {strconv.Itoa(int(fileType))},
@@ -51,14 +68,14 @@ func (f *familyAPI) list(ctx context.Context, parent pkg.Entry, fileType pkg.Fil
 		"orderBy":    {"1"},
 		"descending": {"true"},
 		"pageNum":    {strconv.Itoa(page)},
-		"pageSize":   {"200"},
+		"pageSize":   {strconv.Itoa(familyListPageSize)},
 	}
 	if !f.isRoot(parent) {
 		params.Set("folderId", parent.ID())
 	}
 	var response listFileResp
 	if err := f.base.invoker.GetScopedContext(ctx, invoker.FamilyScope, "/family/file/listFiles.action", params, &response); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	result := make([]pkg.Entry, 0, len(response.Result.Files)+len(response.Result.Folders))
 	for _, entry := range response.Result.Files {
@@ -76,14 +93,26 @@ func (f *familyAPI) list(ctx context.Context, parent pkg.Entry, fileType pkg.Fil
 			break
 		}
 	}
-	if page*200 < response.Result.Count {
-		more, err := f.list(ctx, parent, fileType, page+1)
+	return result, page*familyListPageSize < response.Result.Count, nil
+}
+
+// findChild makes a fresh lookup. A positive result stops all remaining pages
+// for this component; absence still requires traversing the complete listing.
+func (f *familyAPI) findChild(ctx context.Context, parent pkg.Entry, name string) (pkg.Entry, error) {
+	for page := 1; ; page++ {
+		entries, more, err := f.listPage(ctx, parent, pkg.All, page)
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, more...)
+		for _, entry := range entries {
+			if entry.Name() == name {
+				return entry, nil
+			}
+		}
+		if !more {
+			return nil, fs.ErrNotExist
+		}
 	}
-	return result, nil
 }
 
 func (f *familyAPI) Search(ctx context.Context, parent pkg.Entry, fileType pkg.FileType, name string) ([]pkg.Entry, error) {
@@ -114,18 +143,11 @@ func (f *familyAPI) Stat(ctx context.Context, name string) (pkg.Entry, error) {
 	current := f.root
 	parts := strings.Split(strings.TrimPrefix(name, "/"), "/")
 	for index, part := range parts {
-		entries, err := f.List(ctx, current, pkg.All)
+		found, err := f.findChild(ctx, current, part)
 		if err != nil {
 			return nil, err
 		}
-		var found pkg.Entry
-		for _, entry := range entries {
-			if entry.Name() == part {
-				found = entry
-				break
-			}
-		}
-		if found == nil || (index < len(parts)-1 && !found.IsDir()) {
+		if index < len(parts)-1 && !found.IsDir() {
 			return nil, fs.ErrNotExist
 		}
 		current = found

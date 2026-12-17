@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gowsp/cloud189/pkg/drive"
 )
@@ -119,5 +120,72 @@ func TestFolderLinkRefused(t *testing.T) {
 	}
 	if _, err := os.Stat(item.part()); err != nil {
 		t.Fatal("removed through link")
+	}
+}
+
+type mockFolderPreparer struct {
+	stat func(context.Context, string) (drive.Entry, error)
+	make func(context.Context, string, fs.FileMode) error
+}
+
+func (f mockFolderPreparer) StatContext(ctx context.Context, name string) (drive.Entry, error) {
+	return f.stat(ctx, name)
+}
+func (f mockFolderPreparer) Mkdir(ctx context.Context, name string, mode fs.FileMode) error {
+	return f.make(ctx, name, mode)
+}
+
+func TestFamilyFolderAlreadyExistsWhileCreationLockHeld(t *testing.T) {
+	root := t.TempDir()
+	task := &transfer{transferView: transferView{transferSpec: transferSpec{
+		Upload: true, Family: "scope", Root: root, Local: filepath.Join(root, "one.txt"), Base: ".", Path: "existing",
+	}}}
+	var q transferQueue
+	q.mkdir.Lock()
+	result := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		result <- q.prepareFolder(ctx, mockFolderPreparer{stat: func(_ context.Context, path string) (drive.Entry, error) {
+			if path != task.Path {
+				return nil, fs.ErrInvalid
+			}
+			return treeEntry{name: path, dir: true}, nil
+		}, make: func(context.Context, string, fs.FileMode) error { return fs.ErrExist }}, task)
+	}()
+	select {
+	case err := <-result:
+		q.mkdir.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		q.mkdir.Unlock()
+		<-result
+		t.Fatal("an existing family's folder was blocked by the creation lock")
+	}
+}
+
+func TestFamilyFolderChecksAgainAfterMissAndRejectsFileCollision(t *testing.T) {
+	root := t.TempDir()
+	task := &transfer{transferView: transferView{transferSpec: transferSpec{
+		Upload: true, Family: "scope", Root: root, Local: filepath.Join(root, "one.txt"), Base: ".", Path: "new",
+	}}}
+	for _, isDir := range []bool{true, false} {
+		calls := 0
+		var q transferQueue
+		err := q.prepareFolder(context.Background(), mockFolderPreparer{stat: func(_ context.Context, path string) (drive.Entry, error) {
+			calls++
+			if calls == 1 {
+				return nil, fs.ErrNotExist
+			}
+			return treeEntry{name: path, dir: isDir}, nil
+		}, make: func(context.Context, string, fs.FileMode) error {
+			t.Fatal("miss must be rechecked before making any folder")
+			return nil
+		}}, task)
+		if calls != 2 || (isDir && err != nil) || (!isDir && !errors.Is(err, fs.ErrExist)) {
+			t.Fatalf("dir=%t, stat calls=%d, err=%v", isDir, calls, err)
+		}
 	}
 }

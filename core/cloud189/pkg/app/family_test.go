@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -818,4 +819,63 @@ func TestFamilyToPersonalTransferProtocol(t *testing.T) {
 	if err := family.CopyToPersonal(context.Background(), target, source); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestFamilyStatStopsAtPositivePageButNeverCachesAbsence(t *testing.T) {
+	state := make(chan int, 1)
+	state <- 1 // "needle" appears first, then on the last page, then is absent.
+	requests := make(chan int, 30)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		page := int(q.Get("pageNum")[0] - '0')
+		requests <- page
+		if r.URL.Path != "/family/file/listFiles.action" || q.Get("familyId") != "123" || q.Get("pageSize") != "200" || q.Get("folderId") != "" {
+			t.Error("incorrect family page request")
+			http.Error(w, "bad scope", http.StatusBadRequest)
+			return
+		}
+		target := <-state
+		state <- target
+		files := make([]map[string]any, 0, 200)
+		for i := 0; i < 200; i++ {
+			name := fmt.Sprintf("entry-%d-%d", page, i)
+			if i == 0 && page == target {
+				name = "needle"
+			}
+			files = append(files, map[string]any{"id": page*200 + i, "parentId": 99, "name": name, "size": 1})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"fileListAO": map[string]any{"count": 1000, "fileList": files, "folderList": []any{}}})
+	}))
+	defer server.Close()
+	family := newTestFamilyAPI(t, server.URL)
+	ctx := context.Background()
+	check := func(wantPages int, wantID string) {
+		t.Helper()
+		got, err := family.Stat(ctx, "/needle")
+		if wantID == "" {
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected absence, got %v", err)
+			}
+		} else if err != nil || got.ID() != wantID {
+			t.Fatalf("expected ID %s, got %v, %v", wantID, got, err)
+		}
+		if len(requests) != wantPages {
+			t.Fatalf("received %d requests, want %d", len(requests), wantPages)
+		}
+		for i := 1; i <= wantPages; i++ {
+			if page := <-requests; page != i {
+				t.Fatalf("request %d was page %d", i, page)
+			}
+		}
+	}
+	check(1, "200") // Old Stat traversed all five pages before finding this.
+	<-state
+	state <- 5
+	check(5, "1000") // A replacement late in the listing must be found.
+	<-state
+	state <- 0
+	check(5, "") // A fresh missing result cannot be inferred from one page.
+	<-state
+	state <- 1
+	check(1, "200") // A prior miss must never hide a new remote collision.
 }
