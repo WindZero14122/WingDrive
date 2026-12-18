@@ -10,7 +10,8 @@ type UploadStage string
 
 const (
 	UploadChecks  UploadStage = "directory_checks"
-	UploadPrepare UploadStage = "hash_prepare"
+	UploadPrepare UploadStage = "local_staging"
+	UploadHash    UploadStage = "hash"
 	UploadInit    UploadStage = "init"
 	UploadTarget  UploadStage = "part_target"
 	UploadPayload UploadStage = "payload"

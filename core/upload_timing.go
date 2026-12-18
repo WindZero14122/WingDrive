@@ -33,7 +33,7 @@ func familyUploadTiming(ctx context.Context, t *transfer) context.Context {
 }
 func observeUploadStage(stage drive.UploadStage, d time.Duration) {
 	switch stage {
-	case drive.UploadChecks, drive.UploadPrepare, drive.UploadInit, drive.UploadTarget, drive.UploadPayload, drive.UploadCommit, drive.UploadReceipt:
+	case drive.UploadChecks, drive.UploadPrepare, drive.UploadHash, drive.UploadInit, drive.UploadTarget, drive.UploadPayload, drive.UploadCommit, drive.UploadReceipt:
 	default:
 		return
 	}

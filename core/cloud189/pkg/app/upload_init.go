@@ -115,7 +115,10 @@ func (u *uploader) Write(source pkg.Source) error {
 	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
 	if track != nil && track.saved.UploadID != "" {
 		cp := track.saved
-		if cp.MD5 != source.MD5() || cp.Parent != source.ParentID() || cp.Parts < 0 || cp.Parts > source.SliceCount() {
+		finishHash := drive.TimeUploadStage(u.ctx, drive.UploadHash)
+		md5 := source.MD5()
+		finishHash()
+		if cp.MD5 != md5 || cp.Parent != source.ParentID() || cp.Parts < 0 || cp.Parts > source.SliceCount() {
 			return ErrSourceChanged
 		}
 		if err := u.uploadParts(source, cp.UploadID); err != nil {
@@ -123,9 +126,7 @@ func (u *uploader) Write(source pkg.Source) error {
 		}
 		return u.commitUpload(source, cp.UploadID, true)
 	}
-	finishInit := drive.TimeUploadStage(u.ctx, drive.UploadInit)
 	session, err := u.initUpload(source)
-	finishInit()
 	if err != nil {
 		return err
 	}
@@ -280,8 +281,10 @@ func (u *uploader) initUpload(source pkg.Source) (*uploadInfo, error) {
 	if source.LazyCheck() {
 		params.Set("lazyCheck", "1")
 	} else {
+		finishHash := drive.TimeUploadStage(u.ctx, drive.UploadHash)
 		params.Set("fileMd5", source.MD5())
 		params.Set("sliceMd5", source.SliceMD5())
+		finishHash()
 		if sourceWithError, ok := source.(pkg.ErrorSource); ok {
 			if err := sourceWithError.Err(); err != nil {
 				return nil, fmt.Errorf("read upload source: %w", err)
@@ -289,7 +292,10 @@ func (u *uploader) initUpload(source pkg.Source) (*uploadInfo, error) {
 		}
 	}
 	var response initResp
-	if err := u.request(u.profile.initMethod, u.endpoint("initMultiUpload"), params, &response); err != nil {
+	finishInit := drive.TimeUploadStage(u.ctx, drive.UploadInit)
+	err := u.request(u.profile.initMethod, u.endpoint("initMultiUpload"), params, &response)
+	finishInit()
+	if err != nil {
 		return nil, err
 	}
 	if response.Data.UploadFileId == "" {
