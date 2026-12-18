@@ -497,7 +497,7 @@ func TestFamilyMultipartUploadProtocol(t *testing.T) {
 	if err := uploader.Write(&staticUpload{parentID: family.root.ID(), name: "file.txt", data: "data"}); err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(timings) != "[init part_target payload commit]" {
+	if fmt.Sprint(timings) != "[hash init part_target payload commit]" {
 		t.Fatalf("timed stages: %v", timings)
 	}
 	if got := strings.Join(paths, ","); got != "/family/initMultiUpload,/family/getMultiUploadUrls,/part,/family/commitMultiUploadFile" {
