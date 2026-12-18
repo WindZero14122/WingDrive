@@ -154,7 +154,7 @@ class _DriveState extends State<Drive> with WindowListener {
   List<Map> jobs = [];
   List<Map> bulkJobs = [];
   int bulkSessionRevision = 0;
-  final bulkRequests = <(String, String, String), String>{};
+  final bulkRequests = <((String, String, String), bool), String>{};
   final bulkSamples = <String, (int, int, double)>{};
   int lastBulkPoll = -1500;
   String? bulkError;
@@ -839,6 +839,14 @@ class _DriveState extends State<Drive> with WindowListener {
                               ),
                               onPressed: () => run('正在扫描文件夹', uploadFolder),
                               child: const Text('上传文件夹'),
+                            ),
+                            MenuItemButton(
+                              leadingIcon: const Icon(Icons.code),
+                              onPressed: () => run(
+                                '正在预览源码目录',
+                                () => uploadFolder(sourceOnly: true),
+                              ),
+                              child: const Text('上传文件夹（只传源码）'),
                             ),
                           ],
                           builder: (_, menu, _) => FilledButton.icon(

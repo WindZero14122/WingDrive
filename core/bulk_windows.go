@@ -24,7 +24,12 @@ const bulkScanBatch = 250
 
 var errBulkPaused = errors.New("bulk scan paused")
 
+const bulkSourceV1 = "source-v1"
+const maxSourceScanVisits = 2 * maxBulkFiles
+
 type bulkGroup struct {
+	SourcePolicy                      string `json:",omitempty"`
+	SourceLocal                       string `json:",omitempty"` // on disk only: older readers reject filtered records
 	ID, Local, Family, Path, Identity string
 	Paused, ScanComplete              bool
 	Error                             string
@@ -33,6 +38,7 @@ type bulkGroup struct {
 }
 
 type bulkSummary struct {
+	SourceOnly                                      bool `json:",omitempty"`
 	ID, Name, Local, Family, Path, State, Error     string
 	Scanned, Total, Done, Failed, Conflict, Skipped int
 	ScanLimit                                       int
@@ -156,7 +162,23 @@ func (b *bulkWindows) loadGroups() error {
 		}
 		var g bulkGroup
 		if b.store.read("group."+string(id), raw, &g) != nil || g.ID != string(id) ||
-			!filepath.IsAbs(g.Local) || !fs.ValidPath(g.Path) || strings.ContainsAny(g.Path, "\\\x00") || g.Identity == "" {
+			!fs.ValidPath(g.Path) || strings.ContainsAny(g.Path, "\\\x00") || g.Identity == "" {
+			return errQueue
+		}
+		switch g.SourcePolicy {
+		case "":
+			if g.SourceLocal != "" {
+				return errQueue
+			}
+		case bulkSourceV1:
+			if g.Local != "" || !filepath.IsAbs(g.SourceLocal) {
+				return errQueue
+			}
+			g.Local, g.SourceLocal = g.SourceLocal, ""
+		default:
+			return errQueue
+		}
+		if !filepath.IsAbs(g.Local) {
 			return errQueue
 		}
 		b.groups[g.ID] = g
@@ -165,7 +187,18 @@ func (b *bulkWindows) loadGroups() error {
 }
 
 func (b *bulkWindows) saveGroup(g bulkGroup) error {
-	raw, err := b.store.seal("group."+g.ID, g)
+	onDisk := g
+	switch g.SourcePolicy {
+	case "":
+	case bulkSourceV1:
+		// Older clients ignore JSON fields they don't know. Leaving Local
+		// blank makes their absolute-path check reject the bulk store rather
+		// than resume this filtered task as an unfiltered upload.
+		onDisk.Local, onDisk.SourceLocal = "", g.Local
+	default:
+		return errQueue
+	}
+	raw, err := b.store.seal("group."+g.ID, onDisk)
 	if err != nil {
 		return err
 	}
@@ -397,6 +430,7 @@ func (b *bulkWindows) summary(g bulkGroup) (bulkSummary, error) {
 	}
 	r.ID, r.Local, r.Family, r.Path, r.Name, r.Error = g.ID, g.Local, g.Family, g.Path, filepath.Base(g.Local), g.Error
 	r.ScanLimit = g.ScanLimit
+	r.SourceOnly = g.SourcePolicy == bulkSourceV1
 	r.UploadBytes = b.q.traffic.bulkUpload[g.ID]
 	switch {
 	case b.storeErr != nil:
@@ -488,6 +522,31 @@ func (b *bulkWindows) detail(g bulkGroup, r request) (bulkDetails, error) {
 	return res, e
 }
 
+// Caller holds the queue mutex. Check the original folder request before
+// expanding it into ordinary jobs, so a filtered upload cannot be restarted
+// through the unfiltered small-folder path.
+func (b *bulkWindows) guardOrdinaryFolderUpload(tasks []transferSpec) error {
+	for _, task := range tasks {
+		if !task.Upload || !filepath.IsAbs(task.Local) {
+			continue
+		}
+		for _, g := range b.groups {
+			if g.SourcePolicy == "" || !strings.EqualFold(g.Local, filepath.Clean(task.Local)) ||
+				g.Family != task.Family || !strings.EqualFold(g.Path, task.Path) {
+				continue
+			}
+			sum, err := b.summary(g)
+			if err != nil {
+				return err
+			}
+			if sum.State != "done" {
+				return errBulkSourceMode
+			}
+		}
+	}
+	return nil
+}
+
 func (b *bulkWindows) startGroup(r request) (bulkSummary, error) {
 	fail := bulkSummary{}
 	if !validToken(r.ID) || r.ID != strings.ToLower(r.ID) || !filepath.IsAbs(r.Local) ||
@@ -499,7 +558,16 @@ func (b *bulkWindows) startGroup(r request) (bulkSummary, error) {
 	if r.Local == filepath.Dir(r.Local) || !safeComponent(filepath.Base(r.Local)) {
 		return fail, errUnsafeTree
 	}
+	policy := ""
+	if r.Op == "bulkSourceStart" {
+		policy = bulkSourceV1
+	} else if r.SourceOnly || r.PreviewIdentity != "" {
+		return fail, fs.ErrInvalid
+	}
 	identity, e := backupIdentity(r.Local)
+	if policy != "" && (e != nil || r.PreviewIdentity == "" || r.PreviewIdentity != identity) {
+		return fail, errBulkSourcePreviewStale
+	}
 	if e != nil {
 		return fail, e
 	}
@@ -510,12 +578,18 @@ func (b *bulkWindows) startGroup(r request) (bulkSummary, error) {
 		if !same(g) {
 			return fail, fs.ErrInvalid
 		}
+		if g.SourcePolicy != policy {
+			return fail, errBulkSourceMode
+		}
 		b.q.start()
 		return b.summary(g)
 	}
 	for _, id := range b.groupIDs() {
 		g := b.groups[id]
-		if !same(g) {
+		sameTarget := strings.EqualFold(g.Local, r.Local) && g.Family == r.Family && strings.EqualFold(g.Path, r.Path)
+		// A replaced local root must not make a conflicting-mode group
+		// disappear from the guard while its old transfer is still active.
+		if !same(g) && !(sameTarget && (g.SourcePolicy != "" || policy != "")) {
 			continue
 		}
 		sum, e := b.summary(g)
@@ -523,8 +597,24 @@ func (b *bulkWindows) startGroup(r request) (bulkSummary, error) {
 			return fail, e
 		}
 		if sum.State != "done" {
+			if !same(g) || g.SourcePolicy != policy {
+				return fail, errBulkSourceMode
+			}
 			b.q.start()
 			return sum, nil
+		}
+	}
+	if policy != "" {
+		// A small regular folder upload might already occupy this same
+		// destination, despite not having a bulk group.
+		for _, item := range b.q.items {
+			if item.BulkID != "" || !item.Upload || item.finished() || item.Family != r.Family ||
+				!strings.EqualFold(item.Base, r.Path) || !strings.EqualFold(item.Root, filepath.Dir(r.Local)) {
+				continue
+			}
+			if rel, err := filepath.Rel(r.Local, item.Local); err == nil && filepath.IsLocal(rel) {
+				return fail, errBulkSourceMode
+			}
 		}
 	}
 	if len(b.groups) >= maxBulkGroups {
@@ -536,7 +626,7 @@ func (b *bulkWindows) startGroup(r request) (bulkSummary, error) {
 			return fail, e
 		}
 	}
-	g := bulkGroup{ID: r.ID, Local: r.Local, Family: r.Family, Path: r.Path, Identity: identity}
+	g := bulkGroup{ID: r.ID, Local: r.Local, Family: r.Family, Path: r.Path, Identity: identity, SourcePolicy: policy}
 	if e = b.saveGroup(g); e != nil {
 		return fail, e
 	}
@@ -545,7 +635,7 @@ func (b *bulkWindows) startGroup(r request) (bulkSummary, error) {
 }
 
 func (b *bulkWindows) command(r request) (any, error) {
-	if r.Op == "bulkStart" {
+	if r.Op == "bulkStart" || r.Op == "bulkSourceStart" {
 		return b.startGroup(r)
 	}
 	if r.Op == "bulkList" {
@@ -769,6 +859,14 @@ func (b *bulkWindows) verifySource(t *transfer) error {
 	id, e := backupIdentity(g.Local)
 	if e != nil || id != g.Identity {
 		return errBackupRoot
+	}
+	if g.SourcePolicy != "" && t.Local != g.Local {
+		// Revalidate descendant ancestors before handing the file to the
+		// worker; a directory replaced by a junction after scanning must
+		// not redirect a staged path outside the selected tree.
+		if _, e := backupIdentity(filepath.Dir(t.Local)); e != nil {
+			return e
+		}
 	}
 	p, e := syscall.UTF16PtrFromString(t.Local)
 	if e != nil {
@@ -995,9 +1093,27 @@ func (b *bulkWindows) scan(g bulkGroup) {
 }
 
 func scanBulkTree(g bulkGroup, add func(*transfer) error, tick func() error) error {
+	return scanBulkTreeWithExclusions(g, add, tick, nil)
+}
+
+func scanBulkTreeWithExclusions(g bulkGroup, add func(*transfer) error, tick func() error, omitted func(string)) error {
+	if g.SourcePolicy != "" && g.SourcePolicy != bulkSourceV1 {
+		return fs.ErrInvalid
+	}
 	if identity, e := backupIdentity(g.Local); e != nil || identity != g.Identity {
 		return errBackupRoot
 	}
+	sourceOnly := g.SourcePolicy == bulkSourceV1
+	exclude := func(rel string) {
+		if omitted != nil {
+			omitted(filepath.ToSlash(rel))
+		}
+	}
+	if sourceOnly && sourceExcluded(filepath.Base(g.Local), g.Local, true, false) {
+		exclude(".")
+		return tick()
+	}
+	visited := 0
 	var walk func(string, string, int) error
 	leaf := func(local, rel string, dir bool, info fs.FileInfo, m string) error {
 		t := &transfer{BulkID: g.ID, transferView: transferView{Key: bulkChildKey(g.ID, rel), State: "queued", transferSpec: transferSpec{
@@ -1045,6 +1161,16 @@ func scanBulkTree(g bulkGroup, add func(*transfer) error, tick func() error) err
 			for _, entry := range entries {
 				seen = true
 				child, childRel := filepath.Join(local, entry.Name()), filepath.Join(rel, entry.Name())
+				if sourceOnly {
+					visited++
+					if visited > maxSourceScanVisits {
+						return errBulkLimit
+					}
+					if sourceExcluded(entry.Name(), child, entry.IsDir(), entry.Type()&os.ModeSymlink != 0) {
+						exclude(childRel)
+						continue
+					}
+				}
 				if !safeComponent(entry.Name()) || entry.Type()&os.ModeSymlink != 0 {
 					if e := leaf(child, childRel, entry.IsDir(), nil, "不支持的名称或链接，未上传。"); e != nil {
 						return e

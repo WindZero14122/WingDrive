@@ -133,22 +133,47 @@ extension BulkUploads on _DriveState {
     applyBulk(groups);
   }
 
-  Future<void> startBulk((String, String, String) target) async {
+  Future<void> startBulk(
+    (String, String, String) target, {
+    String? previewIdentity,
+  }) async {
+    final sourceOnly = previewIdentity != null;
     final client = core!;
     final session = bulkSessionRevision;
-    final id = bulkRequests.putIfAbsent(target, bulkNewRequestID);
+    final request = (target, sourceOnly);
+    final alreadyPending = bulkRequests.containsKey(request);
+    final id = bulkRequests.putIfAbsent(request, bulkNewRequestID);
     Map? summary;
     try {
       summary =
           await client.call(
-                'bulkStart',
+                sourceOnly ? 'bulkSourceStart' : 'bulkStart',
                 family: target.$1,
                 path: target.$2,
                 local: target.$3,
-                options: {'ID': id},
+                options: {
+                  'ID': id,
+                  if (previewIdentity != null)
+                    'PreviewIdentity': previewIdentity,
+                },
               )
               as Map;
-    } catch (_) {
+      if ((summary['SourceOnly'] == true) != sourceOnly) {
+        summary = null;
+        throw const FormatException('Bulk upload mode not confirmed');
+      }
+    } catch (error) {
+      if (error is CoreCommandError &&
+          (error.code == 'bulk_source_mode_conflict' ||
+              error.code == 'bulk_source_preview_stale')) {
+        if (!alreadyPending &&
+            mounted &&
+            core == client &&
+            session == bulkSessionRevision) {
+          bulkRequests.remove(request);
+        }
+        rethrow;
+      }
       // Reconcile first; a deliberate retry uses the original key.
       if (mounted &&
           core == client &&
@@ -156,7 +181,7 @@ extension BulkUploads on _DriveState {
           client.idle) {
         await pollBulk(initial: true);
         for (final row in bulkJobs) {
-          if (row['ID'] == id) {
+          if (row['ID'] == id && (row['SourceOnly'] == true) == sourceOnly) {
             summary = row;
             break;
           }
@@ -167,7 +192,7 @@ extension BulkUploads on _DriveState {
       }
     }
     if (!mounted || core != client || session != bulkSessionRevision) return;
-    bulkRequests.remove(target);
+    bulkRequests.remove(request);
     upsertBulk(summary);
     update(() {
       transferView = true;
