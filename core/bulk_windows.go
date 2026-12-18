@@ -73,7 +73,9 @@ type bulkWindows struct {
 	scanning map[string]bool
 	storeErr error
 	// The queue mutex owns all manifest writes and these derived counts.
-	stats map[string]bulkSummary
+	stats          map[string]bulkSummary
+	receipts       map[string]*deferredReceipt
+	receiptNetwork chan struct{}
 }
 
 func openBulk(q *transferQueue) (bulkRuntime, error) {
@@ -586,6 +588,9 @@ func (b *bulkWindows) command(r request) (any, error) {
 		if e := b.saveGroup(g); e != nil {
 			return nil, e
 		}
+		if g.Paused {
+			b.cancelReceipts(g.ID, "")
+		}
 		for _, t := range b.q.items {
 			if t.BulkID != g.ID {
 				continue
@@ -649,6 +654,7 @@ func (b *bulkWindows) discardGroup(g bulkGroup) error {
 	if e != nil {
 		return e
 	}
+	b.cancelReceipts(g.ID, "")
 	delete(b.groups, g.ID)
 	delete(b.stats, g.ID)
 	delete(b.q.traffic.bulkUpload, g.ID)
@@ -699,7 +705,11 @@ func (b *bulkWindows) changeItem(g bulkGroup, r request) error {
 	default:
 		return fs.ErrInvalid
 	}
-	return b.storeItem(t)
+	if err := b.storeItem(t); err != nil {
+		return err
+	}
+	b.cancelReceipts(g.ID, t.Key)
+	return nil
 }
 
 func (b *bulkWindows) scanRunnable(id string) bool {
@@ -733,6 +743,7 @@ func (b *bulkWindows) canLeave(forget bool) error {
 }
 
 func (b *bulkWindows) leave(forget bool) error {
+	b.cancelReceipts("", "")
 	if b.store == nil {
 		return nil
 	}

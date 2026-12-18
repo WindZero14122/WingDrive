@@ -15,11 +15,15 @@ var familyReceiptDelays = []time.Duration{250 * time.Millisecond, 750 * time.Mil
 // Recheck only a temporarily absent leaf under the persisted commit parent.
 // Legacy pending receipts are handled by the original single read-only check.
 func reconcileFamilyReceipt(ctx context.Context, d uploadTargetObserver, t *transfer, delays []time.Duration) error {
+	return reconcileFamilyReceiptWithin(ctx, d, t, delays, 5*time.Second)
+}
+
+func reconcileFamilyReceiptWithin(ctx context.Context, d uploadTargetObserver, t *transfer, delays []time.Duration, budget time.Duration) error {
 	if t.BulkCommitParent == "" || !validToken(t.BulkCommit) {
 		return errBulkReceipt
 	}
 	defer drive.TimeUploadStage(ctx, drive.UploadReceipt)()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	dest := path.Join(t.Path, t.targetName())
 	for attempt := 0; ; attempt++ {

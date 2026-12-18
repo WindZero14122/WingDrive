@@ -607,8 +607,16 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		}
 		t.Error = jobFailureMessage(t, err)
 	}
-	_ = q.save()
+	saved := q.save() == nil
 	q.start()
+	if saved && t.State == "failed" && t.BulkID != "" && t.Family != "" &&
+		t.BulkCommitParent != "" && errors.Is(err, drive.ErrUploadUnconfirmed) && errors.Is(err, fs.ErrNotExist) {
+		if b, ok := q.bulk.(interface {
+			scheduleReceipt(*transfer, uploadTargetObserver)
+		}); ok {
+			b.scheduleReceipt(t, d)
+		}
+	}
 }
 func matchesUploadReceipt(t *transfer, entry drive.Entry) bool {
 	return entry != nil && !entry.IsDir() && entry.Size() == t.Size &&
@@ -754,10 +762,6 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		}
 	}
 	if err != nil {
-		if t.BulkID != "" && t.Family != "" && t.BulkCommit != "" &&
-			errors.Is(err, drive.ErrUploadUnconfirmed) && errors.Is(err, fs.ErrNotExist) {
-			return reconcileFamilyReceipt(ctx, d, t, familyReceiptDelays)
-		}
 		return err
 	}
 	if entry.Size() != t.Size || t.Checkpoint.MD5 != "" && contentMD5(entry) != "" && !strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry)) {
