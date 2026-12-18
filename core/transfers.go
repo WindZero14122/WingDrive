@@ -236,7 +236,14 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 	if r.Op == "enqueue" {
 		q.mu.Lock()
 		capacity := maxJobs - len(q.items)
+		var guardErr error
+		if q.bulk != nil {
+			guardErr = q.bulk.guardOrdinaryFolderUpload(r.Tasks)
+		}
 		q.mu.Unlock()
+		if guardErr != nil {
+			return nil, guardErr
+		}
 		ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
 		defer cancel()
 		expanded, err := s.expand(ctx, r.Tasks, capacity)

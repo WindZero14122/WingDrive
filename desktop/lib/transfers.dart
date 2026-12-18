@@ -189,19 +189,93 @@ extension Transfers on _DriveState {
     'Size': e['Dir'] == true ? 0 : e['Size'],
     'Dir': e['Dir'] == true,
   };
-  Future<void> uploadFolder() async {
+  Future<void> uploadFolder({bool sourceOnly = false}) async {
     final targetFamily = family;
     final targetPath = path;
     final client = core;
     final session = bulkSessionRevision;
-    final folder = await widget.pickDirectory(confirmButtonText: '上传此文件夹');
+    final folder = await widget.pickDirectory(
+      confirmButtonText: sourceOnly ? '预览源码上传' : '上传此文件夹',
+    );
     if (folder == null ||
         !mounted ||
         client != core ||
         session != bulkSessionRevision)
       return;
     final target = (targetFamily, targetPath, folder);
-    if (!bulkRequests.containsKey(target)) {
+    bool sameSession() =>
+        mounted && client == core && session == bulkSessionRevision;
+    if (bulkRequests.containsKey((target, !sourceOnly))) {
+      throw '此文件夹有未确认的批量请求，请在同一上传方式下检查或重试';
+    }
+    if (sourceOnly) {
+      final preview = await client!.call('bulkSourcePreview', local: folder);
+      if (!sameSession()) return;
+      if (preview is! Map ||
+          preview['Included'] is! int ||
+          (preview['Included'] as int) < 0 ||
+          preview['Excluded'] is! int ||
+          (preview['Excluded'] as int) < 0 ||
+          preview['PreviewIdentity'] is! String ||
+          (preview['PreviewIdentity'] as String).isEmpty ||
+          preview['Examples'] is! List ||
+          !(preview['Examples'] as List).every((item) => item is String)) {
+        throw '无法读取源码上传预览，未创建上传任务';
+      }
+      final included = preview['Included'] as int;
+      final excluded = preview['Excluded'] as int;
+      final unsupported = preview['Unsupported'];
+      final space = spaces[targetFamily] ?? '当前空间';
+      final cloudPath = targetPath == '.' ? '/' : '/$targetPath';
+      final examples = (preview['Examples'] as List).cast<String>().take(20);
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: const Text('预览：只传源码'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('上传到：$space $cloudPath'),
+              Text('拟上传 $included 项 · 排除 $excluded 项'),
+              if (unsupported is int && unsupported > 0)
+                Text('另有 $unsupported 项不可读取或不受支持，不属于排除规则。'),
+              const Text('只排除预设目录和 Git 元数据，不按文件扩展名筛选。其余文件（含隐藏配置）仍会上传。'),
+              if (included == 0) const Text('没有可上传的内容。'),
+              if (examples.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                const Text('排除示例（不统计子目录中的文件）'),
+                for (final item in examples)
+                  Text(item, maxLines: 3, overflow: TextOverflow.ellipsis),
+              ],
+              if (excluded > examples.length)
+                Text('另有 ${excluded - examples.length} 项未显示'),
+              const SizedBox(height: 12),
+              const Text('仅本次生效。确认后会重新扫描；如果整个文件夹被替换，需要重新预览。'),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: included == 0 ? null : () => Navigator.pop(ctx, true),
+              child: const Text('确认只传源码'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true && sameSession()) {
+        await startBulk(
+          target,
+          previewIdentity: preview['PreviewIdentity'] as String,
+        );
+      }
+      return;
+    }
+    if (!bulkRequests.containsKey((target, false))) {
       try {
         await enqueue([
           {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
@@ -1174,6 +1175,16 @@ class BulkFake extends Fake {
   final bool capacity;
   bool loseReceipt;
   final starts = <String>[];
+  final modes = <bool>[];
+  bool sourceModeConflict = false, sourcePreviewStale = false;
+  bool sourceWrongReceipt = false;
+  final startOps = <String>[];
+  Object? preview = {
+    'Included': 7,
+    'Excluded': 2,
+    'PreviewIdentity': 'test-preview-identity',
+    'Examples': ['node_modules', 'nested/build'],
+  };
   final offsets = <int>[];
   final filters = <String>[];
   int discards = 0;
@@ -1195,13 +1206,40 @@ class BulkFake extends Fake {
         ops.add(op);
         if (!capacity) throw '没有收到响应';
         throw const CoreCommandError('queue_capacity', '队列额度不足');
+      case 'bulkSourcePreview':
+        ops.add(op);
+        expect(local, r'C:\Tree');
+        return preview;
       case 'bulkStart':
+      case 'bulkSourceStart':
+        final source = op == 'bulkSourceStart';
+        startOps.add(op);
+        modes.add(source);
+        expect(options.containsKey('SourceOnly'), isFalse);
+        expect(
+          options['PreviewIdentity'],
+          source ? 'test-preview-identity' : null,
+        );
         final id = options['ID'] as String;
         starts.add(id);
         expect(id, matches(RegExp(r'^[a-f0-9]{32}$')));
         expect(local, r'C:\Tree');
         expect(path, '.');
         expect(family, '');
+        if (sourceModeConflict) {
+          sourceModeConflict = false;
+          throw const CoreCommandError(
+            'bulk_source_mode_conflict',
+            '同一目录已有不同上传方式的任务',
+          );
+        }
+        if (sourcePreviewStale) {
+          sourcePreviewStale = false;
+          throw const CoreCommandError(
+            'bulk_source_preview_stale',
+            '文件夹已变化，请重新预览',
+          );
+        }
         if (loseReceipt) {
           loseReceipt = false;
           throw '没有收到批量创建回执';
@@ -1209,6 +1247,7 @@ class BulkFake extends Fake {
         return group = {
           'ID': id,
           'Name': '大目录',
+          if (source && !sourceWrongReceipt) 'SourceOnly': true,
           'Local': local,
           'Path': path,
           'Family': family,
@@ -1302,6 +1341,146 @@ Widget bulkTestHome(BulkFake fake) => MaterialApp(
 );
 
 void bulkUploadTests() {
+  Future<void> openSourcePreview(WidgetTester t) async {
+    await t.tap(find.text('上传'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('上传文件夹（只传源码）'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 300));
+  }
+
+  testWidgets('source-only preview is opt-in and can cancel on narrow screen', (
+    t,
+  ) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(420, 600);
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final fake = BulkFake();
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openSourcePreview(t);
+    expect(find.text('预览：只传源码'), findsOneWidget);
+    expect(find.text('拟上传 7 项 · 排除 2 项'), findsOneWidget);
+    expect(find.text('node_modules'), findsOneWidget);
+    expect(find.textContaining('含隐藏配置'), findsOneWidget);
+    expect(fake.starts, isEmpty);
+    expect(fake.ops.where((op) => op == 'enqueue'), isEmpty);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+    expect(fake.starts, isEmpty);
+    expect(t.takeException(), isNull);
+
+    await openManualFolder(t);
+    expect(fake.ops.where((op) => op == 'bulkSourcePreview'), hasLength(1));
+    expect(fake.ops.where((op) => op == 'enqueue'), hasLength(1));
+    expect(fake.modes, [false]);
+  });
+
+  testWidgets('source-only retries use the same id without downgrading', (
+    t,
+  ) async {
+    final fake = BulkFake(loseReceipt: true);
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openSourcePreview(t);
+    expect(fake.starts, isEmpty);
+    await t.tap(find.text('确认只传源码'));
+    await t.pumpAndSettle();
+    expect(fake.modes, [true]);
+    expect(find.textContaining('暂未确认批量任务'), findsOneWidget);
+
+    await openManualFolder(t);
+    expect(fake.starts, hasLength(1));
+    expect(fake.ops.where((op) => op == 'enqueue'), isEmpty);
+    expect(find.textContaining('有未确认的批量请求'), findsOneWidget);
+
+    await openSourcePreview(t);
+    await t.tap(find.text('确认只传源码'));
+    await t.pumpAndSettle();
+    expect(fake.modes, [true, true]);
+    expect(fake.starts, [fake.starts.first, fake.starts.first]);
+    expect(fake.ops.where((op) => op == 'enqueue'), isEmpty);
+  });
+
+  testWidgets('source-only mode conflict is definite and does not reuse id', (
+    t,
+  ) async {
+    final fake = BulkFake()..sourceModeConflict = true;
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openSourcePreview(t);
+    await t.tap(find.text('确认只传源码'));
+    await t.pumpAndSettle();
+    expect(find.text('同一目录已有不同上传方式的任务'), findsOneWidget);
+    await openSourcePreview(t);
+    await t.tap(find.text('确认只传源码'));
+    await t.pumpAndSettle();
+    expect(fake.starts, hasLength(2));
+    expect(fake.starts.first, isNot(fake.starts.last));
+    expect(fake.modes, [true, true]);
+    expect(fake.ops.where((op) => op == 'enqueue'), isEmpty);
+  });
+
+  testWidgets('source-only stale preview requires a new preview', (t) async {
+    final fake = BulkFake()..sourcePreviewStale = true;
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openSourcePreview(t);
+    await t.tap(find.text('确认只传源码'));
+    await t.pumpAndSettle();
+    expect(find.text('文件夹已变化，请重新预览'), findsOneWidget);
+    expect(fake.startOps, ['bulkSourceStart']);
+    expect(fake.ops.where((op) => op == 'enqueue'), isEmpty);
+    await openSourcePreview(t);
+    await t.tap(find.text('确认只传源码'));
+    await t.pumpAndSettle();
+    expect(fake.starts, hasLength(2));
+    expect(fake.starts.first, isNot(fake.starts.last));
+    expect(fake.startOps, ['bulkSourceStart', 'bulkSourceStart']);
+  });
+
+  testWidgets('source-only rejects a summary without a confirmed mode', (
+    t,
+  ) async {
+    final fake = BulkFake()..sourceWrongReceipt = true;
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openSourcePreview(t);
+    await t.tap(find.text('确认只传源码'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('暂未确认批量任务'), findsOneWidget);
+    expect(fake.startOps, ['bulkSourceStart']);
+    expect(fake.ops.where((op) => op == 'enqueue'), isEmpty);
+  });
+
+  testWidgets('source-only preview with no eligible entries cannot submit', (
+    t,
+  ) async {
+    final fake = BulkFake()
+      ..preview = {
+        'Included': 0,
+        'Excluded': 1,
+        'PreviewIdentity': 'test-preview-identity',
+        'Unsupported': 1,
+        'Examples': ['build'],
+      };
+    await t.pumpWidget(bulkTestHome(fake));
+    await t.pumpAndSettle();
+    await openSourcePreview(t);
+    expect(find.text('没有可上传的内容。'), findsOneWidget);
+    final confirm = t.widget<FilledButton>(
+      find.ancestor(
+        of: find.text('确认只传源码'),
+        matching: find.byType(FilledButton),
+      ),
+    );
+    expect(confirm.onPressed, isNull);
+    expect(fake.starts, isEmpty);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+  });
+
   testWidgets(
     'bulk group opens from pre-admission capacity failure and pages details',
     (t) async {

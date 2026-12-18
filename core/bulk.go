@@ -10,6 +10,8 @@ import (
 
 var errBulkStorage = errors.New("bulk manifest storage unavailable")
 var errBulkLimit = errors.New("bulk manifest limit")
+var errBulkSourcePreviewStale = errors.New("bulk source preview stale")
+var errBulkSourceMode = errors.New("bulk source mode conflict")
 var errBulkUnverified = errors.New("bulk conflict target cannot be verified")
 
 var errBulkReceipt = errors.New("bulk upload requires cloud receipt reconciliation")
@@ -21,6 +23,7 @@ type bulkRuntime interface {
 	pump()
 	transferRunnable(string) bool
 	verifySource(*transfer) error
+	guardOrdinaryFolderUpload([]transferSpec) error
 }
 
 func visibleJobs(items []*transfer) []*transfer {
