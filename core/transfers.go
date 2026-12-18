@@ -545,7 +545,7 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	// A possible remote commit is always reconciled read-only, even if the
 	// source no longer exists. In particular, it may not recreate directories.
 	if err == nil && t.BulkCommit != "" {
-		if t.Family != "" {
+		if t.Family != "" && t.BulkCommitParent != "" {
 			err = reconcileFamilyReceipt(ctx, d, t, familyReceiptDelays)
 		} else {
 			entry, statErr := d.StatContext(ctx, path.Join(t.Path, t.targetName()))

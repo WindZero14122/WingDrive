@@ -6,16 +6,19 @@ import (
 	"io/fs"
 	"path"
 	"time"
+
+	"github.com/gowsp/cloud189/pkg/drive"
 )
 
 var familyReceiptDelays = []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}
 
 // Recheck only a temporarily absent leaf under the persisted commit parent.
-// Old pending receipts without a recorded parent cannot be auto-confirmed.
+// Legacy pending receipts are handled by the original single read-only check.
 func reconcileFamilyReceipt(ctx context.Context, d uploadTargetObserver, t *transfer, delays []time.Duration) error {
 	if t.BulkCommitParent == "" || !validToken(t.BulkCommit) {
 		return errBulkReceipt
 	}
+	defer drive.TimeUploadStage(ctx, drive.UploadReceipt)()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	dest := path.Join(t.Path, t.targetName())
