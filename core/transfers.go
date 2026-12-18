@@ -684,15 +684,18 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		t.replace = entry
 	}
 	var parentID string
+	observedInitial := t.BulkID != "" && t.Family != ""
 	check := func() error { return t.checkTarget(d.StatContext(ctx, dest)) }
-	if t.BulkID != "" && t.Family != "" {
+	if observedInitial {
 		check = func() error {
 			defer drive.TimeUploadStage(ctx, drive.UploadChecks)()
 			return t.checkFamilyUploadTarget(ctx, d, dest, &parentID)
 		}
 	}
-	if err := check(); err != nil {
-		return err
+	if !observedInitial {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	ctx = app.BeforeUploadCommit(ctx, check)
 	if t.BulkID != "" {
@@ -735,7 +738,14 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 			opened.Size() != t.Size || opened.ModTime().UnixNano() != t.Modified {
 			return app.ErrSourceChanged
 		}
-		entry, err = d.Put(ctx, dest, file, opened.Size(), options)
+		if observedInitial {
+			entry, err = d.PutObserved(ctx, dest, file, opened.Size(), options,
+				func(parent, leaf drive.Entry, statErr error) error {
+					return t.checkFamilyUploadObservation(parent, leaf, statErr, &parentID)
+				})
+		} else {
+			entry, err = d.Put(ctx, dest, file, opened.Size(), options)
+		}
 	} else {
 		entry, err = d.PutFile(ctx, dest, t.Local, options)
 		var localErr *os.PathError

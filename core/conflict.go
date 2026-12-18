@@ -66,6 +66,10 @@ type uploadTargetObserver interface {
 // A folder move/replacement must fail closed even when the new leaf is absent.
 func (t *transfer) checkFamilyUploadTarget(ctx context.Context, d uploadTargetObserver, dest string, parentID *string) error {
 	parent, item, err := d.ObserveTarget(ctx, dest)
+	return t.checkFamilyUploadObservation(parent, item, err, parentID)
+}
+
+func (t *transfer) checkFamilyUploadObservation(parent, item drive.Entry, err error, parentID *string) error {
 	if parent == nil {
 		if *parentID != "" && errors.Is(err, fs.ErrNotExist) {
 			return drive.ErrUploadParentChanged

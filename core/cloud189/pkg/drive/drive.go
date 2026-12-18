@@ -154,6 +154,20 @@ var ErrUploadUnconfirmed = fmt.Errorf("upload committed but cloud result could n
 var ErrUploadParentChanged = errors.New("upload destination parent changed")
 
 func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, options PutOptions) (Entry, error) {
+	return f.putObserved(ctx, name, r, size, options, nil)
+}
+
+// PutObserved lets the caller bind its initial collision/parent guard to the
+// same fresh observation that selects the destination for this write. It
+// does not replace a fresh check required by the upload protocol before commit.
+func (f *FS) PutObserved(ctx context.Context, name string, r io.Reader, size int64, options PutOptions, check func(Entry, Entry, error) error) (Entry, error) {
+	if check == nil {
+		return nil, fs.ErrInvalid
+	}
+	return f.putObserved(ctx, name, r, size, options, check)
+}
+
+func (f *FS) putObserved(ctx context.Context, name string, r io.Reader, size int64, options PutOptions, check func(Entry, Entry, error) error) (Entry, error) {
 	if err := validName("put", name); err != nil {
 		return nil, err
 	}
@@ -167,17 +181,26 @@ func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, opti
 		}
 		return nil, err
 	}
+	if check != nil && (!parent.IsDir() || parent.ID() == "") {
+		return nil, ErrUploadParentChanged
+	}
 	if options.ParentID != "" && (!parent.IsDir() || parent.ID() != options.ParentID) {
 		return nil, ErrUploadParentChanged
 	}
 	stat := func() (Entry, error) {
 		defer TimeUploadStage(ctx, UploadChecks)()
-		if options.ParentID != "" {
+		if check != nil || options.ParentID != "" {
 			return f.statTargetChild(ctx, parent, name, base)
 		}
 		return f.statContext(ctx, name)
 	}
-	if existing, statErr := stat(); statErr == nil && !options.Overwrite {
+	existing, statErr := stat()
+	if check != nil {
+		if err := check(parent, existing, statErr); err != nil {
+			return nil, err
+		}
+	}
+	if statErr == nil && !options.Overwrite {
 		if options.Exclusive {
 			return nil, fs.ErrExist
 		}
