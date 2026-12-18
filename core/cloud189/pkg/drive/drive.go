@@ -158,7 +158,9 @@ func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, opti
 		return nil, err
 	}
 	parentName, base := splitName(name)
+	finishParent := TimeUploadStage(ctx, UploadChecks)
 	parent, err := f.statContext(ctx, parentName)
+	finishParent()
 	if err != nil {
 		if options.ParentID != "" && errors.Is(err, fs.ErrNotExist) {
 			return nil, ErrUploadParentChanged
@@ -169,6 +171,7 @@ func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, opti
 		return nil, ErrUploadParentChanged
 	}
 	stat := func() (Entry, error) {
+		defer TimeUploadStage(ctx, UploadChecks)()
 		if options.ParentID != "" {
 			return f.statTargetChild(ctx, parent, name, base)
 		}
@@ -192,7 +195,9 @@ func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, opti
 		return nil, err
 	}
 	f.invalidate(parent)
+	finish := TimeUploadStage(ctx, UploadReceipt)
 	entry, err := f.statContext(ctx, name)
+	finish()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUploadUnconfirmed, err)
 	}

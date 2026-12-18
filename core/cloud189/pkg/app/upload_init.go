@@ -18,6 +18,7 @@ import (
 	pkg "github.com/gowsp/cloud189/internal/app/upload"
 	"github.com/gowsp/cloud189/internal/invoker"
 	"github.com/gowsp/cloud189/internal/util"
+	"github.com/gowsp/cloud189/pkg/drive"
 )
 
 const defaultUploadURL = "https://upload.cloud.189.cn"
@@ -122,7 +123,9 @@ func (u *uploader) Write(source pkg.Source) error {
 		}
 		return u.commitUpload(source, cp.UploadID, true)
 	}
+	finishInit := drive.TimeUploadStage(u.ctx, drive.UploadInit)
 	session, err := u.initUpload(source)
+	finishInit()
 	if err != nil {
 		return err
 	}
@@ -330,11 +333,16 @@ func (u *uploader) uploadParts(source pkg.Source, uploadID string) error {
 				return fmt.Errorf("read upload source: %w", err)
 			}
 		}
+		finishTarget := drive.TimeUploadStage(u.ctx, drive.UploadTarget)
 		target, err := u.getUploadTarget(uploadID, fmt.Sprintf("%d-%s", index+1, part.Name()))
+		finishTarget()
 		if err != nil {
 			return err
 		}
-		if err := u.putPart(part, target); err != nil {
+		finishPayload := drive.TimeUploadStage(u.ctx, drive.UploadPayload)
+		err = u.putPart(part, target)
+		finishPayload()
+		if err != nil {
 			return err
 		}
 		if track != nil {
@@ -425,6 +433,7 @@ func (u *uploader) commitUpload(source pkg.Source, uploadID string, uploaded boo
 	if source.Overwrite() {
 		params.Set("opertype", "3")
 	}
+	defer drive.TimeUploadStage(u.ctx, drive.UploadCommit)()
 	var response uploadResult
 	return u.request(u.profile.commitMethod, u.endpoint("commitMultiUploadFile"), params, &response)
 }

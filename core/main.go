@@ -233,6 +233,8 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	switch r.Op {
+	case "uploadTiming":
+		return currentUploadTimings(), nil
 	case "updateInfo":
 		return map[string]any{"Version": buildVersion, "Enabled": updateKey != "", "Online": updateURL != ""}, nil
 	case "checkUpdate":

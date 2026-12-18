@@ -527,7 +527,7 @@ func (q *transferQueue) start() {
 		t.sent = 0
 		t.State = "running"
 		running++
-		go q.work(ctx, c, t)
+		go q.work(familyUploadTiming(ctx, t), c, t)
 	}
 }
 func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
@@ -558,7 +558,9 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 			err = q.bulk.verifySource(t)
 		}
 		if err == nil {
+			finish := drive.TimeUploadStage(ctx, drive.UploadChecks)
 			err = q.prepareFolder(ctx, d, t)
+			finish()
 		}
 		if err == nil && !t.Dir && t.KeepBoth {
 			err = q.chooseName(ctx, d, t)
@@ -679,7 +681,10 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	var parentID string
 	check := func() error { return t.checkTarget(d.StatContext(ctx, dest)) }
 	if t.BulkID != "" && t.Family != "" {
-		check = func() error { return t.checkFamilyUploadTarget(ctx, d, dest, &parentID) }
+		check = func() error {
+			defer drive.TimeUploadStage(ctx, drive.UploadChecks)()
+			return t.checkFamilyUploadTarget(ctx, d, dest, &parentID)
+		}
 	}
 	if err := check(); err != nil {
 		return err

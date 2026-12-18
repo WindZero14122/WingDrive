@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	pkg "github.com/gowsp/cloud189/internal/app/upload"
 	"github.com/gowsp/cloud189/internal/invoker"
@@ -489,8 +490,15 @@ func TestFamilyMultipartUploadProtocol(t *testing.T) {
 	defer server.Close()
 	family := newTestFamilyAPI(t, server.URL)
 	uploader := newTestFamilyUploader(family, server.URL)
+	var timings []drivepkg.UploadStage
+	uploader.ctx = drivepkg.WithUploadTiming(uploader.ctx, func(stage drivepkg.UploadStage, _ time.Duration) {
+		timings = append(timings, stage)
+	})
 	if err := uploader.Write(&staticUpload{parentID: family.root.ID(), name: "file.txt", data: "data"}); err != nil {
 		t.Fatal(err)
+	}
+	if fmt.Sprint(timings) != "[init part_target payload commit]" {
+		t.Fatalf("timed stages: %v", timings)
 	}
 	if got := strings.Join(paths, ","); got != "/family/initMultiUpload,/family/getMultiUploadUrls,/part,/family/commitMultiUploadFile" {
 		t.Fatalf("paths=%s", got)

@@ -292,12 +292,15 @@ func (b *familyBackend) CopyToPersonal(ctx context.Context, target drive.Entry, 
 }
 
 func writeReader(ctx context.Context, writer appupload.Writer, parent drive.Entry, name string, r io.Reader, size int64, options drive.PutOptions) error {
+	finish := drive.TimeUploadStage(ctx, drive.UploadPrepare)
 	path, err := makeTempSource(ctx, r)
 	if err != nil {
+		finish()
 		return err
 	}
 	defer os.Remove(path)
 	source, err := appupload.NewFile(parent.ID(), path, name, options.Overwrite)
+	finish()
 	if err != nil {
 		return err
 	}
