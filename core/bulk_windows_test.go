@@ -177,13 +177,30 @@ func TestBulkRecoveryAcrossBothAdmissionAndTerminalWindows(t *testing.T) {
 	// Secret upload checkpoint and uncertain commit intent survive restart.
 	q.items[0].Checkpoint = app.UploadCheckpoint{UploadID: "test-receipt", MD5: bulkTestID, Parts: 1}
 	q.items[0].BulkCommit = bulkTestID
+	q.items[0].BulkCommitParent = "test-parent-identity"
 	q.items[0].State = "running"
 	if e := q.save(); e != nil {
 		t.Fatal(e)
 	}
 	q, b = reopenBulk(t, b)
-	if t0 := q.items[0]; t0.State != "queued" || t0.Checkpoint.Parts != 1 || t0.BulkCommit != bulkTestID {
+	if t0 := q.items[0]; t0.State != "queued" || t0.Checkpoint.Parts != 1 || t0.BulkCommit != bulkTestID || t0.BulkCommitParent != "test-parent-identity" {
 		t.Fatalf("%+v", t0)
+	}
+	// Flushing a receipt failure must preserve its parent after shadow removal.
+	q.items[0].State = "failed"
+	if e := b.flush(); e != nil || len(q.items) != 0 {
+		t.Fatalf("failed shadow was not flushed: %d, %v", len(q.items), e)
+	}
+	q, b = reopenBulk(t, b)
+	row, e := b.item(g.ID, rows[1].Key)
+	if e != nil || row.BulkCommitParent != "test-parent-identity" {
+		t.Fatalf("manifest lost commit parent: %+v, %v", row, e)
+	}
+	if e := b.changeItem(g, request{ItemID: row.Key, Action: "retry"}); e != nil {
+		t.Fatal(e)
+	}
+	if e := b.admit(); e != nil || len(q.items) != 1 || q.items[0].BulkCommitParent != "test-parent-identity" {
+		t.Fatalf("re-admission lost commit parent: %d, %v", len(q.items), e)
 	}
 	closeBulk(t, b)
 }

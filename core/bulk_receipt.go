@@ -1,0 +1,47 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"path"
+	"time"
+)
+
+var familyReceiptDelays = []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}
+
+// Recheck only a temporarily absent leaf under the persisted commit parent.
+// Old pending receipts without a recorded parent cannot be auto-confirmed.
+func reconcileFamilyReceipt(ctx context.Context, d uploadTargetObserver, t *transfer, delays []time.Duration) error {
+	if t.BulkCommitParent == "" || !validToken(t.BulkCommit) {
+		return errBulkReceipt
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	dest := path.Join(t.Path, t.targetName())
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return errBulkReceipt
+		}
+		parent, entry, err := d.ObserveTarget(ctx, dest)
+		if ctx.Err() != nil || parent == nil || !parent.IsDir() || parent.ID() != t.BulkCommitParent {
+			return errBulkReceipt
+		}
+		if err == nil {
+			if entry != nil && entry.ID() != "" && entry.Name() == t.targetName() && bulkCommitMatches(t, entry) {
+				return nil
+			}
+			return errBulkReceipt
+		}
+		if entry != nil || !errors.Is(err, fs.ErrNotExist) || attempt >= len(delays) {
+			return errBulkReceipt
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errBulkReceipt
+		case <-timer.C:
+		}
+	}
+}

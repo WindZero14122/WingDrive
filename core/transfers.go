@@ -41,6 +41,7 @@ type transferView struct {
 }
 type transfer struct {
 	BulkID                       string           `json:",omitempty"`
+	BulkCommitParent             string           `json:",omitempty"`
 	BulkCommit                   string           `json:",omitempty"`
 	BulkConfirm                  *bulkObservation `json:",omitempty"`
 	BulkReplace                  bool             `json:",omitempty"`
@@ -544,9 +545,13 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	// A possible remote commit is always reconciled read-only, even if the
 	// source no longer exists. In particular, it may not recreate directories.
 	if err == nil && t.BulkCommit != "" {
-		entry, statErr := d.StatContext(ctx, path.Join(t.Path, t.targetName()))
-		if statErr != nil || !bulkCommitMatches(t, entry) {
-			err = errBulkReceipt
+		if t.Family != "" {
+			err = reconcileFamilyReceipt(ctx, d, t, familyReceiptDelays)
+		} else {
+			entry, statErr := d.StatContext(ctx, path.Join(t.Path, t.targetName()))
+			if statErr != nil || !bulkCommitMatches(t, entry) {
+				err = errBulkReceipt
+			}
 		}
 	} else if err == nil && t.ReceiptPending {
 		entry, statErr := d.StatContext(ctx, path.Join(t.Path, t.targetName()))
@@ -694,13 +699,13 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		ctx = app.OnUploadCommitIntent(ctx, func(digest string) error {
 			q.mu.Lock()
 			defer q.mu.Unlock()
-			if !validToken(digest) {
+			if !validToken(digest) || t.Family != "" && parentID == "" {
 				return errQueue
 			}
-			old := t.BulkCommit
-			t.BulkCommit = digest
+			old, oldParent := t.BulkCommit, t.BulkCommitParent
+			t.BulkCommit, t.BulkCommitParent = digest, parentID
 			if err := q.save(); err != nil {
-				t.BulkCommit = old
+				t.BulkCommit, t.BulkCommitParent = old, oldParent
 				return err
 			}
 			return nil
@@ -739,6 +744,10 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		}
 	}
 	if err != nil {
+		if t.BulkID != "" && t.Family != "" && t.BulkCommit != "" &&
+			errors.Is(err, drive.ErrUploadUnconfirmed) && errors.Is(err, fs.ErrNotExist) {
+			return reconcileFamilyReceipt(ctx, d, t, familyReceiptDelays)
+		}
 		return err
 	}
 	if entry.Size() != t.Size || t.Checkpoint.MD5 != "" && contentMD5(entry) != "" && !strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry)) {
