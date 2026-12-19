@@ -143,8 +143,10 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 				message = "无法读取个人云回收站，请检查网络或重新进行网页授权"
 			case errors.Is(err, app.ErrPortal):
 				message = "网页授权未完成，请重新扫码"
+			case errors.Is(err, app.ErrPortalIdentityUnavailable):
+				message = "未取得完整账号信息，无法确认是同一账号。重复扫码通常无用，请直接在天翼云盘官网 cloud.189.cn 使用回收站或分享功能。"
 			case errors.Is(err, app.ErrMismatch):
-				message = "账号不匹配或无法核对，请使用当前云盘账号扫码"
+				message = "扫码账号与当前云盘账号不同，请用当前账号重新扫码。"
 			case errors.Is(err, app.ErrShareCreate):
 				message = "无法确认分享结果，请先在天翼云盘的我的分享中核对，避免重复创建"
 			case errors.Is(err, app.ErrShareLarge):
