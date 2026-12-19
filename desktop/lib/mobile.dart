@@ -9,6 +9,7 @@ import 'job_status.dart';
 import 'wingdrive_ui.dart';
 part 'mobile_downloads.dart';
 part 'mobile_uploads.dart';
+part 'mobile_space_actions.dart';
 
 void main() => runApp(const MobileDrive());
 
@@ -396,8 +397,15 @@ class _BrowserState extends State<_Browser> {
             ),
             PopupMenuButton(
               enabled: !busy,
-              onSelected: (_) => logout(),
+              onSelected: (value) {
+                if (value == 'space') {
+                  showSpaceDetails();
+                } else if (value == 'logout') {
+                  logout();
+                }
+              },
               itemBuilder: (_) => [
+                const PopupMenuItem(value: 'space', child: Text('空间详情')),
                 const PopupMenuItem(value: 'logout', child: Text('退出登录')),
               ],
             ),

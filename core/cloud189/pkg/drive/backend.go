@@ -25,9 +25,11 @@ const (
 )
 
 type Space struct {
-	Nickname  string `json:"nickname,omitempty"`
-	Available uint64 `json:"available,omitempty"`
-	Capacity  uint64 `json:"capacity,omitempty"`
+	Nickname       string `json:"nickname,omitempty"`
+	Available      uint64 `json:"available,omitempty"`
+	Capacity       uint64 `json:"capacity,omitempty"`
+	AvailableKnown bool   `json:"availableKnown,omitempty"`
+	CapacityKnown  bool   `json:"capacityKnown,omitempty"`
 }
 
 type Usage struct {
