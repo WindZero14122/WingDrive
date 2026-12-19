@@ -84,6 +84,7 @@ class _Bridge {
   bool cancelPicker = false;
   bool rejectMark = false;
   bool unreadable = false;
+  String? pickerFailure;
   Completer<List<Object?>>? delayedJournal;
   bool differentOwnerLocal = false;
 
@@ -107,6 +108,13 @@ class _Bridge {
           expect(call.arguments['family'], '');
           expect(call.arguments['directory'], '.');
           if (cancelPicker) return null;
+          if (pickerFailure != null) {
+            throw PlatformException(
+              code: pickerFailure!,
+              message: 'private-provider-message',
+              details: 'private-path-details',
+            );
+          }
           state = 'ready';
           if (changeOwnerAfterPick) core.owner = _key;
           return row();
@@ -172,6 +180,19 @@ Future<void> _recovery(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets('picker failures show only recognized local staging messages', (
+    t,
+  ) async {
+    final c = _UploadCore(), b = _Bridge()..pickerFailure = 'upload_space';
+    await _launch(t, c, b);
+    await _pick(t);
+    expect(find.text('本地空间不足，或无法检查可用空间。'), findsOneWidget);
+    b.pickerFailure = 'private-unknown-code';
+    await _pick(t);
+    expect(find.text('无法选取上传文件，请重试。'), findsOneWidget);
+    expect(find.textContaining('private-'), findsNothing);
+    expect(c.enqueues, 0);
+  });
   testWidgets(
     'phone confirms then enqueues exactly once and renders no fake speed',
     (t) async {

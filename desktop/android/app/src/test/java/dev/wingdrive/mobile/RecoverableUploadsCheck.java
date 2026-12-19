@@ -26,6 +26,15 @@ public final class RecoverableUploadsCheck {
         throw new AssertionError("Operation accepted");
     }
 
+    private static void stageFailure(RecoverableUploads.Phase phase, Checked action) throws Exception {
+        try { action.run(); }
+        catch (RecoverableUploads.StageFailure e) {
+            check(e.phase == phase && phase.code.equals(e.getMessage()) && e.getCause() == null);
+            return;
+        }
+        throw new AssertionError("Expected sanitized stage failure");
+    }
+
     private static Path root(Path parent, String name) throws IOException {
         return Files.createDirectory(parent.resolve(name));
     }
@@ -80,6 +89,19 @@ public final class RecoverableUploadsCheck {
         check("queued".equals(confirmed.get("state")) && KEY.equals(confirmed.get("key")));
         check(Files.isRegularFile(local));
 
+        Path diagnostics = root(parent, "diagnostics");
+        var low = new RecoverableUploads(diagnostics, sync, BYTES.length, a -> a.fileKey(), p -> (32L << 20) + BYTES.length - 1);
+        stageFailure(RecoverableUploads.Phase.SPACE, () -> stage(low, BYTES.length));
+        var noProbe = new RecoverableUploads(diagnostics, sync, BYTES.length, a -> a.fileKey(),
+            p -> { throw new IOException("private-path example"); });
+        stageFailure(RecoverableUploads.Phase.SPACE, () -> stage(noProbe, BYTES.length));
+        check(Files.notExists(diagnostics.resolve("recoverable-uploads-v1")));
+        stageFailure(RecoverableUploads.Phase.SIZE, () -> stage(r, BYTES.length + 1));
+        stageFailure(RecoverableUploads.Phase.METADATA,
+            () -> r.stage(A, "", ".", "..", 0, () -> new ByteArrayInputStream(new byte[0])));
+        stageFailure(RecoverableUploads.Phase.COPY,
+            () -> r.stage(A, "", ".", "read-fault", -1, () -> { throw new IOException("private-provider"); }));
+
         Path fault = root(parent, "fault");
         var full = new RecoverableUploads(fault, sync, BYTES.length);
         var target = stage(full, BYTES.length);
@@ -99,7 +121,7 @@ public final class RecoverableUploadsCheck {
         rejected(() -> stage(bigger, BYTES.length + 1));
         check(bigger.list(A).isEmpty());
         var interrupted = cleanupFixture(truncated, p -> { throw new IOException("synthetic"); }, BYTES.length);
-        rejected(() -> stage(interrupted, BYTES.length));
+        stageFailure(RecoverableUploads.Phase.SYNC, () -> stage(interrupted, BYTES.length));
         check(bigger.list(A).isEmpty());
 
         check(slotCount(truncated) == 0);
@@ -111,7 +133,7 @@ public final class RecoverableUploadsCheck {
         check(slotCount(truncated) == 0);
         // Failed first copy must not touch an older ready attempt or its bytes.
         var survivor = stage(bigger, BYTES.length);
-        rejected(() -> stage(interrupted, BYTES.length));
+        stageFailure(RecoverableUploads.Phase.SYNC, () -> stage(interrupted, BYTES.length));
         check(slotCount(truncated) == 1 && bigger.list(A).equals(List.of(survivor)));
         Path afterPublish = root(parent, "publication-fault");
         AtomicInteger publicationFences = new AtomicInteger();

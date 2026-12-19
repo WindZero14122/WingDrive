@@ -39,6 +39,22 @@ final class RecoverableUploads {
     private static final Pattern ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
     private final Path base, journal;
     private final long maxBytes;
+    private final SpaceProbe space;
+
+    interface SpaceProbe { long available(Path base) throws IOException; }
+
+    enum Phase {
+        METADATA("upload_metadata"), SIZE("upload_size"), SPACE("upload_space"),
+        STORAGE("upload_storage"), COPY("upload_copy"), SYNC("upload_sync"), PUBLISH("upload_publish");
+
+        final String code;
+        Phase(String code) { this.code = code; }
+    }
+
+    static final class StageFailure extends IOException {
+        final Phase phase;
+        StageFailure(Phase phase) { super(phase.code); this.phase = phase; }
+    }
     private final DirectorySync sync;
     private final Function<BasicFileAttributes, Object> fileIdentity;
 
@@ -55,7 +71,13 @@ final class RecoverableUploads {
 
     RecoverableUploads(Path privateRoot, DirectorySync sync, long maxBytes,
                        Function<BasicFileAttributes, Object> fileIdentity) throws IOException {
+        this(privateRoot, sync, maxBytes, fileIdentity, base -> Files.getFileStore(base).getUsableSpace());
+    }
+
+    RecoverableUploads(Path privateRoot, DirectorySync sync, long maxBytes,
+                       Function<BasicFileAttributes, Object> fileIdentity, SpaceProbe space) throws IOException {
         if (maxBytes < 0 || maxBytes > MAX_BYTES) throw new IOException("Invalid size bound");
+        this.space = space;
         this.fileIdentity = fileIdentity;
         this.maxBytes = maxBytes;
         this.base = privateRoot.toRealPath();
@@ -89,27 +111,35 @@ final class RecoverableUploads {
 
     Map<String, Object> stage(String account, String family, String directory, String name,
                              long expected, Source source) throws IOException {
-        validateAccount(account);
-        validateTarget(family, directory);
-        validateName(name);
-        if (expected < -1 || expected > maxBytes) throw new IOException("Invalid upload size");
-        long usable = Files.getFileStore(base).getUsableSpace();
-        // Keep room for app/database writes. This is a check, not a filesystem reservation.
-        long budget = Math.min(maxBytes, Math.max(0, usable - (32L << 20)));
-        if (usable < (32L << 20) || expected > budget) throw new IOException("Insufficient local staging space");
-        createOwnedDirectory(journal);
-        Path accountFolder = journal.resolve(account);
-        createOwnedDirectory(accountFolder);
-        String id = UUID.randomUUID().toString();
-        Attempt attempt = new Attempt(fileIdentity, base, journal, accountFolder);
+        Attempt attempt = null;
+        Phase phase = Phase.METADATA;
         try {
+            validateAccount(account);
+            validateTarget(family, directory);
+            validateName(name);
+            if (expected < -1 || expected > maxBytes) throw new StageFailure(Phase.SIZE);
+            phase = Phase.SPACE;
+            long usable = space.available(base);
+            // Keep room for app/database writes; this is a check, not a reservation.
+            long margin = 32L << 20;
+            if (usable < margin) throw new StageFailure(Phase.SPACE);
+            long budget = Math.min(maxBytes, usable - margin);
+            if (expected > budget) throw new StageFailure(Phase.SPACE);
+            phase = Phase.STORAGE;
+            createOwnedDirectory(journal);
+            Path accountFolder = journal.resolve(account);
+            createOwnedDirectory(accountFolder);
+            String id = UUID.randomUUID().toString();
+            attempt = new Attempt(fileIdentity, base, journal, accountFolder);
             Path slot = attempt.directory(accountFolder.resolve(id));
             Path data = attempt.directory(slot.resolve("data"));
             Path local = data.resolve(name);
             long size;
+            phase = Phase.COPY;
             try (InputStream in = source.open(); FileChannel out = attempt.file(local)) {
                 if (in == null) throw new IOException("Missing upload data");
                 size = copy(in, out, expected, budget);
+                phase = Phase.SYNC;
                 out.force(true);
             }
             sync.force(data);
@@ -117,6 +147,7 @@ final class RecoverableUploads {
             sync.force(accountFolder);
             sync.force(journal);
             sync.force(base);
+            phase = Phase.PUBLISH;
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             try (DataOutputStream out = new DataOutputStream(buf)) {
                 out.writeInt(MAGIC);
@@ -137,11 +168,13 @@ final class RecoverableUploads {
             // An interrupted/failed rename is not proof that publication did not happen.
             attempt.mayBePublished = true;
             Files.move(pending, slot.resolve(RECORD), ATOMIC_MOVE);
+            phase = Phase.SYNC;
             sync.force(slot);
             return row(id, local, name, size, family, directory, "ready", null);
         } catch (IOException | RuntimeException e) {
-            attempt.removeUnpublished();
-            throw e;
+            if (attempt != null) attempt.removeUnpublished();
+            if (e instanceof StageFailure failure) throw failure;
+            throw new StageFailure(phase);
         }
     }
 
@@ -343,11 +376,11 @@ final class RecoverableUploads {
                 buf[0] = (byte)one;
                 count = 1;
             }
-            if (count > limit - total) throw new IOException("Upload size exceeded");
+            if (count > limit - total) throw new StageFailure(Phase.SIZE);
             total += count;
             write(out, ByteBuffer.wrap(buf, 0, count));
         }
-        if (expected >= 0 && total != expected) throw new IOException("Incomplete upload source");
+        if (expected >= 0 && total != expected) throw new StageFailure(Phase.SIZE);
         return total;
     }
 

@@ -3,6 +3,7 @@ package dev.wingdrive.mobile;
 import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.StatFs;
 import android.provider.OpenableColumns;
 import android.system.Os;
 import android.system.OsConstants;
@@ -11,6 +12,7 @@ import io.flutter.plugin.common.MethodChannel;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
@@ -95,13 +97,13 @@ final class UploadDocuments {
         if (pendingCode == 0 || pendingCode != code) return false;
         if (state.acceptPicker(code) == null) return true;
         if (status == Activity.RESULT_CANCELED) {
-            finish(code, null, false);
+            finish(code, null, null);
             return true;
         }
         Uri uri = data == null ? null : data.getData();
         if (status != Activity.RESULT_OK || uri == null || !"content".equals(uri.getScheme())
             || uri.getAuthority() == null || uri.getAuthority().isEmpty()) {
-            finish(code, null, true);
+            finish(code, null, RecoverableUploads.Phase.METADATA);
             return true;
         }
         Target target = pending;
@@ -110,13 +112,15 @@ final class UploadDocuments {
                 if (state.closed()) return;
                 try {
                     Map<String, Object> row = copy(uri, target);
-                    activity.runOnUiThread(() -> finish(code, row, false));
+                    activity.runOnUiThread(() -> finish(code, row, null));
+                } catch (RecoverableUploads.StageFailure e) {
+                    activity.runOnUiThread(() -> finish(code, null, e.phase));
                 } catch (Exception e) {
-                    activity.runOnUiThread(() -> finish(code, null, true));
+                    activity.runOnUiThread(() -> finish(code, null, RecoverableUploads.Phase.STORAGE));
                 }
             });
         } catch (RuntimeException e) {
-            finish(code, null, true);
+            finish(code, null, RecoverableUploads.Phase.STORAGE);
         }
         return true;
     }
@@ -136,13 +140,19 @@ final class UploadDocuments {
                 size = data.getLong(column);
                 if (size < 0) throw new IOException();
             }
+        } catch (IOException | RuntimeException e) {
+            throw new RecoverableUploads.StageFailure(RecoverableUploads.Phase.METADATA);
         }
         return journal().stage(target.account, target.family, target.directory, name, size,
             () -> resolver.openInputStream(uri));
     }
 
     private RecoverableUploads journal() throws IOException {
-        return new RecoverableUploads(activity.getNoBackupFilesDir().toPath(), UploadDocuments::syncDirectory);
+        // Query the private filesystem directly; Android NIO's FileStore lookup
+        // also needs a matching mount table entry, which is not needed here.
+        return new RecoverableUploads(activity.getNoBackupFilesDir().toPath(), UploadDocuments::syncDirectory,
+            RecoverableUploads.MAX_BYTES, BasicFileAttributes::fileKey,
+            directory -> new StatFs(directory.toString()).getAvailableBytes());
     }
 
     private static void syncDirectory(Path directory) throws IOException {
@@ -160,12 +170,12 @@ final class UploadDocuments {
         }
     }
 
-    private void finish(int code, Map<String, Object> row, boolean failed) {
+    private void finish(int code, Map<String, Object> row, RecoverableUploads.Phase failure) {
         MethodChannel.Result result = state.finish(code);
         if (result == null) return;
         pendingCode = 0;
         pending = null;
-        if (failed) recoveryError(result);
+        if (failure != null) result.error(failure.code, null, null);
         else result.success(row);
     }
 

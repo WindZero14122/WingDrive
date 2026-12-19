@@ -316,10 +316,25 @@ extension _BrowserUploads on _BrowserState {
           family != selectedFamily ||
           path != directory)
         return;
-      final data = await _uploadChannel.invokeMethod<Object?>(
-        'pickRecoverableUpload',
-        {'account': owner, 'family': selectedFamily, 'directory': directory},
-      );
+      final Object? data;
+      try {
+        data = await _uploadChannel.invokeMethod<Object?>(
+          'pickRecoverableUpload',
+          {'account': owner, 'family': selectedFamily, 'directory': directory},
+        );
+      } on PlatformException catch (e) {
+        // Never display platform messages/details, even for known codes.
+        throw switch (e.code) {
+          'upload_metadata' => '无法读取所选文件的信息，请重新选择。',
+          'upload_size' => '文件大小不符或超出本地上传限制。',
+          'upload_space' => '本地空间不足，或无法检查可用空间。',
+          'upload_storage' => '无法打开应用的本地上传存储。',
+          'upload_copy' => '无法把所选文件复制到应用内。',
+          'upload_sync' => '无法保存本地上传副本，请先到待恢复上传核对。',
+          'upload_publish' => '无法登记本地上传副本，请先到待恢复上传核对。',
+          _ => '无法选取上传文件，请重试。',
+        };
+      }
       if (data == null) return;
       await session.check(owner);
       final row = _UploadRow(data, owner);
@@ -337,9 +352,8 @@ extension _BrowserUploads on _BrowserState {
       final written = await session.submit(owner, row);
       accepted = true;
       if (mounted && session.isCurrent() && !written) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('已入队；待恢复记录可能暂未更新。')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已入队；待恢复记录可能暂未更新。')));
       }
     });
     if (accepted && session.isCurrent()) await showDownloads();
