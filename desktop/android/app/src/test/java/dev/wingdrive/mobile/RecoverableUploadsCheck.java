@@ -160,6 +160,66 @@ public final class RecoverableUploadsCheck {
             check(java.util.Arrays.equals(BYTES, Files.readAllBytes(preserved)));
         }
 
+        Path deletion = root(parent, "ready-delete");
+        var disposals = cleanupFixture(deletion, sync, BYTES.length);
+        var removable = stage(disposals, BYTES.length);
+        String removeId = (String)removable.get("id");
+        Path removeLocal = Path.of((String)removable.get("local"));
+        check(Boolean.TRUE.equals(removable.get("discardable")));
+        rejected(() -> disposals.discardReady(B, removeId));
+        check(Files.exists(removeLocal));
+        check(disposals.discardReady(A, removeId));
+        check(Files.notExists(removeLocal) && disposals.list(A).isEmpty());
+        check(Files.isRegularFile(removeLocal.getParent().getParent().resolve("started")));
+        rejected(() -> disposals.begin(A, removeId));
+
+        var claimed = stage(disposals, BYTES.length);
+        String claimedId = (String)claimed.get("id");
+        disposals.begin(A, claimedId);
+        rejected(() -> disposals.discardReady(A, claimedId));
+        disposals.markQueued(A, claimedId, KEY);
+        rejected(() -> disposals.discardReady(A, claimedId));
+        check(Files.exists(Path.of((String)claimed.get("local"))));
+
+        var changed = stage(disposals, BYTES.length);
+        String changedId = (String)changed.get("id");
+        Path changedLocal = Path.of((String)changed.get("local"));
+        Files.setLastModifiedTime(changedLocal, java.nio.file.attribute.FileTime.fromMillis(1000));
+        rejected(() -> disposals.discardReady(A, changedId));
+        check(Files.exists(changedLocal));
+
+        var staged = stage(disposals, BYTES.length);
+        String stagedId = (String)staged.get("id");
+        Path stagedLocal = Path.of((String)staged.get("local"));
+        var failTombstone = cleanupFixture(deletion, p -> { throw new IOException("fence"); }, BYTES.length);
+        rejected(() -> failTombstone.discardReady(A, stagedId));
+        check(Files.exists(stagedLocal));
+        rejected(() -> disposals.begin(A, stagedId));
+
+        // A legacy record without a verifiable inode identity remains readable
+        // but must never be used to delete an existing file.
+        Path legacyFolder = root(parent, "legacy-delete");
+        var legacy = new RecoverableUploads(legacyFolder, sync, BYTES.length, a -> null);
+        var old = stage(legacy, BYTES.length);
+        check(Boolean.FALSE.equals(old.get("discardable")));
+        rejected(() -> legacy.discardReady(A, (String)old.get("id")));
+        check(Files.exists(Path.of((String)old.get("local"))));
+
+        Path dual = root(parent, "submit-or-delete");
+        var competing = cleanupFixture(dual, sync, BYTES.length);
+        var other = cleanupFixture(dual, sync, BYTES.length);
+        String shared = (String)stage(competing, BYTES.length).get("id");
+        CountDownLatch sharedStart = new CountDownLatch(1);
+        AtomicInteger victories = new AtomicInteger();
+        Thread discard = new Thread(() -> {
+            try { sharedStart.await(); if (other.discardReady(A, shared)) victories.incrementAndGet(); }
+            catch (IOException ignored) { /* the submit claim may win */ }
+            catch (InterruptedException e) { throw new AssertionError(e); }
+        });
+        Thread submit = new Thread(() -> claim(competing, shared, sharedStart, victories));
+        discard.start(); submit.start(); sharedStart.countDown(); discard.join(); submit.join();
+        check(victories.get() == 1);
+
         Path race = root(parent, "race");
         var left = new RecoverableUploads(race, sync, BYTES.length);
         var right = new RecoverableUploads(race, sync, BYTES.length);

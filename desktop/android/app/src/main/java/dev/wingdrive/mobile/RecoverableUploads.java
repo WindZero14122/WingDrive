@@ -34,7 +34,7 @@ final class RecoverableUploads {
     static final long MAX_BYTES = 8L << 30;
     private static final int MAGIC = 0x57445531, MAX_METADATA = 16_384, DIGEST_BYTES = 32;
     private static final String RECORD = "intent", STARTED = "started", QUEUED = "queued";
-    private static final byte[] START = {1};
+    private static final byte[] START = {1}, DISCARD = {2};
     private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{32}");
     private static final Pattern ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
     private final Path base, journal;
@@ -157,6 +157,8 @@ final class RecoverableUploads {
                 out.writeUTF(directory);
                 out.writeUTF(name);
                 out.writeLong(size);
+                String identity = copyIdentity(Files.readAttributes(local, BasicFileAttributes.class, NOFOLLOW_LINKS));
+                if (identity != null) out.writeUTF(identity);
             }
             byte[] payload = buf.toByteArray();
             buf.write(digest(payload));
@@ -170,7 +172,7 @@ final class RecoverableUploads {
             Files.move(pending, slot.resolve(RECORD), ATOMIC_MOVE);
             phase = Phase.SYNC;
             sync.force(slot);
-            return row(id, local, name, size, family, directory, "ready", null);
+            return read(account, id);
         } catch (IOException | RuntimeException e) {
             if (attempt != null) attempt.removeUnpublished();
             if (e instanceof StageFailure failure) throw failure;
@@ -226,6 +228,11 @@ final class RecoverableUploads {
                 catch (IOException close) { e.addSuppressed(close); }
                 throw e;
             }
+        }
+
+        boolean ownsParents() throws IOException {
+            for (Owned parent : parents) if (!parent.stillOwned()) return false;
+            return true;
         }
 
         void removeUnpublished() {
@@ -286,7 +293,29 @@ final class RecoverableUploads {
         writeNew(slot.resolve(STARTED), START);
         sync.force(slot);
         row.put("state", "uncertain");
+        row.put("discardable", false);
         return row;
+    }
+
+    boolean discardReady(String account, String id) throws IOException {
+        Map<String, Object> row = read(account, id);
+        if (!"ready".equals(row.get("state")) || !Boolean.TRUE.equals(row.get("discardable")))
+            throw new IOException("Upload is not eligible for discard");
+        Path slot = slot(account, id), owner = slot.getParent(), data = slot.resolve("data");
+        Path local = data.resolve((String)row.get("name"));
+        Attempt watch = new Attempt(fileIdentity, base, journal, owner, slot, data);
+        var original = watch.new Owned(local, false);
+        if (!watch.ownsParents() || !original.stillOwned()) throw new IOException("Private file changed");
+        // Share the one exclusive claim with begin(). A partial, failed or
+        // persisted discard marker never makes the row eligible to enqueue again.
+        writeNew(slot.resolve(STARTED), DISCARD);
+        sync.force(slot);
+        if (!watch.ownsParents() || !original.stillOwned() ||
+            !"uncertain".equals(read(account, id).get("state")))
+            throw new IOException("Private file changed");
+        Files.delete(local);
+        sync.force(data);
+        return true;
     }
 
     boolean markQueued(String account, String id, String key) throws IOException {
@@ -321,23 +350,28 @@ final class RecoverableUploads {
             validateTarget(family, directory);
             validateName(name);
             long size = in.readLong();
-            if (size < 0 || size > MAX_BYTES || in.read() != -1) throw new IOException("Invalid upload record");
+            String originalIdentity = in.available() == 0 ? null : in.readUTF();
+            if (size < 0 || size > MAX_BYTES ||
+                (originalIdentity != null && originalIdentity.length() != 64) || in.read() != -1)
+                throw new IOException("Invalid upload record");
             Path data = slot.resolve("data");
             requireDirectory(data);
             Path local = data.resolve(name);
             BasicFileAttributes attrs = Files.readAttributes(local, BasicFileAttributes.class, NOFOLLOW_LINKS);
             if (!attrs.isRegularFile() || attrs.size() != size) throw new IOException("Invalid staged upload");
+            if (originalIdentity != null && !originalIdentity.equals(copyIdentity(attrs)))
+                throw new IOException("Private file changed");
             Path started = slot.resolve(STARTED), queued = slot.resolve(QUEUED);
             if (Files.notExists(started, NOFOLLOW_LINKS) && Files.notExists(queued, NOFOLLOW_LINKS))
-                return row(id, local, name, size, family, directory, "ready", null);
+                return row(id, local, name, size, family, directory, "ready", null, originalIdentity != null);
             try {
                 if (Arrays.equals(bounded(started, START.length), START)) {
                     String key = new String(bounded(queued, 32), StandardCharsets.US_ASCII);
                     if (TOKEN.matcher(key).matches())
-                        return row(id, local, name, size, family, directory, "queued", key);
+                        return row(id, local, name, size, family, directory, "queued", key, false);
                 }
             } catch (IOException ignored) { /* Missing/partial/unsafe marker cannot be replayed. */ }
-            return row(id, local, name, size, family, directory, "uncertain", null);
+            return row(id, local, name, size, family, directory, "uncertain", null, false);
         }
     }
 
@@ -353,7 +387,7 @@ final class RecoverableUploads {
     }
 
     private static Map<String, Object> row(String id, Path file, String name, long size, String family,
-                                            String directory, String state, String key) {
+                                            String directory, String state, String key, boolean sameCopy) {
         Map<String, Object> row = new HashMap<>();
         row.put("id", id);
         row.put("local", file.toString());
@@ -363,6 +397,7 @@ final class RecoverableUploads {
         row.put("directory", directory);
         row.put("state", state);
         if (key != null) row.put("key", key);
+        row.put("discardable", "ready".equals(state) && sameCopy);
         return row;
     }
 
@@ -403,6 +438,18 @@ final class RecoverableUploads {
             if (size > limit) throw new IOException("Upload record too large");
             return Arrays.copyOf(bytes, size);
         }
+    }
+
+    private String copyIdentity(BasicFileAttributes attrs) {
+        Object key = fileIdentity.apply(attrs);
+        if (key == null || !attrs.isRegularFile()) return null;
+        String value = key + "\n" + attrs.size() + "\n" + attrs.lastModifiedTime() + "\n" + attrs.creationTime();
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : digest(value.getBytes(StandardCharsets.UTF_8))) {
+            hex.append(Character.forDigit((b >>> 4) & 15, 16));
+            hex.append(Character.forDigit(b & 15, 16));
+        }
+        return hex.toString();
     }
 
     private static byte[] digest(byte[] data) {

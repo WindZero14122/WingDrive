@@ -55,10 +55,12 @@ class _UploadRow {
       throw const FormatException();
     }
     size = n;
+    discardable = ready && value['discardable'] == true;
   }
 
   late final String id, local, name, family, directory, state;
   late final int size;
+  late final bool discardable;
   bool get ready => state == 'ready';
   bool get uncertain => state == 'uncertain';
   bool same(_UploadRow other) =>
@@ -69,8 +71,15 @@ class _UploadRow {
       directory == other.directory &&
       size == other.size;
 
-  String destination(Map<String, String> spaces) =>
-      '${spaces[family] ?? '家庭云'} · /${directory == '.' ? '' : '$directory/'}$name';
+  String destination(Map<String, String> spaces) {
+    final label = spaces[family];
+    final space = family.isEmpty
+        ? '个人云'
+        : label == null
+        ? '家庭云（未确认）'
+        : '家庭云（$label）';
+    return '$space · /${directory == '.' ? '' : '$directory/'}$name';
+  }
 }
 
 class _UploadJob {
@@ -204,6 +213,38 @@ class _UploadSession {
         true;
   }
 
+  Future<String> familyLabel(String owner, String family) async {
+    await check(owner);
+    if (family.isEmpty) return '个人云';
+    final data = await client.call('families').timeout(_downloadDeadline);
+    await check(owner);
+    if (data is List) {
+      final matching = data.whereType<Map>().where((row) {
+        final id = row['familyId'];
+        return (id is int || id is String) && '$id' == family;
+      });
+      if (matching.length == 1) {
+        final remark = matching.single['remarkName'];
+        return remark is String && remark.trim().isNotEmpty ? remark : family;
+      }
+    }
+    throw '原家庭云当前无法确认，未提交上传。';
+  }
+
+  Future<void> discard(String owner, _UploadRow selected) async {
+    final fresh = await rows(owner);
+    if (!selected.discardable ||
+        !fresh.any((r) => r.discardable && r.same(selected))) {
+      throw '本机暂存记录已变化，没有删除。';
+    }
+    await check(owner);
+    final result = await _uploadChannel.invokeMethod<bool>(
+      'discardRecoverableUpload',
+      {'account': owner, 'id': selected.id},
+    );
+    if (result != true) throw '无法确认本机副本已删除，请刷新核对。';
+  }
+
   Future<bool> submit(String owner, _UploadRow ready) async {
     await check(owner);
     if (!ready.ready) throw '此文件不是待提交状态，不会重复上传。';
@@ -296,6 +337,26 @@ Future<bool> _confirmUpload(BuildContext context, String location) async =>
     ) ==
     true;
 
+Future<bool> _confirmDiscard(BuildContext context, String name) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除本机暂存副本？'),
+        content: Text('只删除应用内的“$name”暂存副本，不影响原文件或云端文件。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除本机副本'),
+          ),
+        ],
+      ),
+    ) ==
+    true;
+
 extension _BrowserUploads on _BrowserState {
   _UploadSession uploadSession(Core client) => _UploadSession(
     client,
@@ -346,6 +407,9 @@ extension _BrowserUploads on _BrowserState {
         throw '上传位置无法确认，请到待恢复上传核对。';
       }
       if (!mounted) return;
+      if (row.family.isNotEmpty && !labels.containsKey(row.family)) {
+        throw '原家庭云当前无法确认，未提交上传。';
+      }
       if (!await _confirmUpload(context, row.destination(labels))) return;
       if (!session.isCurrent() || family != selectedFamily || path != directory)
         return;
@@ -379,7 +443,7 @@ class _UploadRecoveryState extends State<_UploadRecoveryPage> {
     refresh();
   }
 
-  Future<void> refresh([_UploadRow? selected]) async {
+  Future<void> refresh([_UploadRow? selected, bool discard = false]) async {
     if (busy || !widget.session.isCurrent()) return;
     setState(() {
       busy = true;
@@ -388,13 +452,29 @@ class _UploadRecoveryState extends State<_UploadRecoveryPage> {
     try {
       final account = owner ??= await widget.session.account();
       if (!mounted) return;
-      if (selected != null &&
-          selected.ready &&
-          await _confirmUpload(context, selected.destination(widget.spaces))) {
-        if (!mounted) return;
+      if (selected != null && selected.ready) {
         try {
-          final written = await widget.session.submit(account, selected);
-          notice = written ? '已加入传输队列' : '已入队；待恢复记录可能暂未更新。';
+          if (discard && selected.discardable) {
+            if (await _confirmDiscard(context, selected.name) && mounted) {
+              await widget.session.discard(account, selected);
+              notice = '已删除本机暂存副本';
+            }
+          } else if (!discard) {
+            final label = await widget.session.familyLabel(
+              account,
+              selected.family,
+            );
+            if (!mounted) return;
+            final location = selected.destination({selected.family: label});
+            if (await _confirmUpload(context, location) && mounted) {
+              if (await widget.session.familyLabel(account, selected.family) !=
+                  label) {
+                throw '家庭云显示名称已变化，请重新确认。';
+              }
+              final written = await widget.session.submit(account, selected);
+              notice = written ? '已加入传输队列' : '已入队；待恢复记录可能暂未更新。';
+            }
+          }
         } catch (e) {
           notice = e is String ? e : '无法确认状态，请刷新核对。';
         }
@@ -462,9 +542,20 @@ class _UploadRecoveryState extends State<_UploadRecoveryPage> {
                             : '已加入传输队列',
                       ),
                       if (row.ready)
-                        TextButton(
-                          onPressed: busy ? null : () => refresh(row),
-                          child: const Text('继续上传'),
+                        Wrap(
+                          children: [
+                            TextButton(
+                              onPressed: busy ? null : () => refresh(row),
+                              child: const Text('继续上传'),
+                            ),
+                            if (row.discardable)
+                              TextButton(
+                                onPressed: busy
+                                    ? null
+                                    : () => refresh(row, true),
+                                child: const Text('删除本机暂存'),
+                              ),
+                          ],
                         ),
                     ],
                   ),

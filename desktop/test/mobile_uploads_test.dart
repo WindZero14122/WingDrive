@@ -16,6 +16,7 @@ const _local =
 class _UploadCore extends FakeMobile {
   String owner = _owner;
   int enqueues = 0, logouts = 0;
+  List<Map<String, Object?>> families = [];
   bool lost = false;
   List<Map<String, Object?>> jobs = [];
 
@@ -36,6 +37,8 @@ class _UploadCore extends FakeMobile {
         return [
           {'Current': true, 'ID': owner},
         ];
+      case 'families':
+        return families;
       case 'jobs':
         return jobs;
       case 'enqueue':
@@ -79,7 +82,8 @@ Map<String, Object?> _job({int size = 3}) => {
 
 class _Bridge {
   String? state;
-  int begins = 0, marks = 0;
+  int begins = 0, marks = 0, discards = 0;
+  String family = '';
   bool changeOwnerAfterPick = false;
   bool cancelPicker = false;
   bool rejectMark = false;
@@ -94,8 +98,9 @@ class _Bridge {
     'name': 'fixture.txt',
     'size': 3,
     'directory': '.',
-    'family': '',
+    'family': family,
     'state': state,
+    'discardable': state == 'ready',
     if (state == 'queued') 'key': _key,
   };
 
@@ -128,6 +133,12 @@ class _Bridge {
           begins++;
           state = 'uncertain';
           return row();
+        case 'discardRecoverableUpload':
+          expect(call.arguments['id'], _id);
+          expect(state, 'ready');
+          discards++;
+          state = null;
+          return true;
         case 'markRecoverableUploadQueued':
           expect(call.arguments['id'], _id);
           expect(call.arguments['key'], _key);
@@ -180,6 +191,48 @@ Future<void> _recovery(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets(
+    'READY discard requires local-only confirmation and never enqueues',
+    (t) async {
+      final c = _UploadCore(), b = _Bridge()..state = 'ready';
+      await _launch(t, c, b);
+      await _recovery(t);
+      await _tap(t, find.text('删除本机暂存'));
+      expect(find.text('删除本机暂存副本？'), findsOneWidget);
+      await _tap(t, find.text('取消'));
+      expect(b.discards, 0);
+      await _tap(t, find.text('删除本机暂存'));
+      await _tap(t, find.text('删除本机副本'));
+      expect(b.discards, 1);
+      expect(c.enqueues, 0);
+      expect(b.begins, 0);
+      expect(find.text('已删除本机暂存副本'), findsOneWidget);
+    },
+  );
+
+  testWidgets('unconfirmed family never turns into personal upload', (t) async {
+    final c = _UploadCore();
+    final b = _Bridge()
+      ..state = 'ready'
+      ..family = '321';
+    await _launch(t, c, b);
+    await _recovery(t);
+    expect(find.text('家庭云（未确认） · /fixture.txt'), findsOneWidget);
+    expect(find.text('个人云 · /fixture.txt'), findsNothing);
+    await _tap(t, find.text('继续上传'));
+    expect(find.text('原家庭云当前无法确认，未提交上传。'), findsOneWidget);
+    expect(find.text('确认上传'), findsNothing);
+    expect(c.enqueues, 0);
+    expect(b.begins, 0);
+    c.families = [
+      {'familyId': 321, 'remarkName': '个人云'},
+    ];
+    await _tap(t, find.text('继续上传'));
+    expect(find.text('家庭云（个人云） · /fixture.txt'), findsOneWidget);
+    expect(find.text('确认上传'), findsOneWidget);
+    await _tap(t, find.text('稍后'));
+    expect(c.enqueues, 0);
+  });
   testWidgets('picker failures show only recognized local staging messages', (
     t,
   ) async {

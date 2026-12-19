@@ -40,7 +40,8 @@ final class UploadDocuments {
 
     static boolean handles(String method) {
         return method.equals("pickRecoverableUpload") || method.equals("listRecoverableUploads")
-            || method.equals("beginRecoverableUpload") || method.equals("markRecoverableUploadQueued");
+            || method.equals("beginRecoverableUpload") || method.equals("markRecoverableUploadQueued")
+            || method.equals("discardRecoverableUpload");
     }
 
     boolean busy() { return state.busy(); }
@@ -79,6 +80,7 @@ final class UploadDocuments {
                         case "listRecoverableUploads": result.success(uploads.list(account)); break;
                         case "beginRecoverableUpload": result.success(uploads.begin(account, id)); break;
                         case "markRecoverableUploadQueued": result.success(uploads.markQueued(account, id, key)); break;
+                        case "discardRecoverableUpload": result.success(uploads.discardReady(account, id)); break;
                         default: result.notImplemented();
                     }
                 } catch (Exception e) { recoveryError(result); }
