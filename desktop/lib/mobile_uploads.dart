@@ -1,6 +1,9 @@
 part of 'mobile.dart';
 
 const _uploadChannel = MethodChannel('wingdrive/documents');
+// The shared native worker may be copying another file. A journal read may
+// expire locally; the late reply must never continue this action.
+const _uploadJournalReadDeadline = Duration(seconds: 10);
 final _queueKey = RegExp(r'^[a-f0-9]{32}$');
 final _uploadId = RegExp(
   r'^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$',
@@ -180,10 +183,9 @@ class _UploadSession {
 
   Future<List<_UploadRow>> rows(String owner) async {
     await check(owner);
-    final data = await _uploadChannel.invokeListMethod<Object?>(
-      'listRecoverableUploads',
-      {'account': owner},
-    );
+    final data = await _uploadChannel
+        .invokeListMethod<Object?>('listRecoverableUploads', {'account': owner})
+        .timeout(_uploadJournalReadDeadline);
     await check(owner);
     if (data == null) throw const FormatException();
     final found = data.map((row) => _UploadRow(row, owner)).toList();

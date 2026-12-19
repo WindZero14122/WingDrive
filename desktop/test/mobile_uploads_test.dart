@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -82,6 +84,7 @@ class _Bridge {
   bool cancelPicker = false;
   bool rejectMark = false;
   bool unreadable = false;
+  Completer<List<Object?>>? delayedJournal;
   bool differentOwnerLocal = false;
 
   Map<String, Object?> row() => {
@@ -109,6 +112,7 @@ class _Bridge {
           return row();
         case 'listRecoverableUploads':
           if (unreadable) throw PlatformException(code: 'unavailable');
+          if (delayedJournal != null) return await delayedJournal!.future;
           return [if (state != null) row()];
         case 'beginRecoverableUpload':
           expect(call.arguments['id'], _id);
@@ -301,4 +305,53 @@ void main() {
     expect(b.begins, 0);
     expect(c.enqueues, 0);
   });
+
+  testWidgets(
+    'stalled logout probe warns and allows logout; late reply is ignored',
+    (t) async {
+      final c = _UploadCore(), b = _Bridge()..state = 'ready';
+      final late = b.delayedJournal = Completer<List<Object?>>();
+      await _launch(t, c, b);
+      await _tap(t, find.byType(PopupMenuButton<String>));
+      await _tap(t, find.text('退出登录'));
+      expect(find.text('退出当前账号？'), findsNothing);
+      await t.pump(const Duration(seconds: 10));
+      await t.pump(const Duration(milliseconds: 300));
+      expect(find.textContaining('无法核对是否还有待恢复上传'), findsOneWidget);
+      await _tap(t, find.text('退出登录'));
+      expect(c.logouts, 1);
+      late.complete([b.row()]);
+      await t.pumpAndSettle();
+      expect(find.text('退出当前账号？'), findsNothing);
+      expect(c.enqueues, 0);
+      expect(b.begins, 0);
+      expect(b.marks, 0);
+    },
+  );
+
+  testWidgets(
+    'stalled recovery read releases Back; late UNCERTAIN reply cannot reconcile',
+    (t) async {
+      final c = _UploadCore()..jobs = [_job()];
+      final b = _Bridge()..state = 'uncertain';
+      final late = b.delayedJournal = Completer<List<Object?>>();
+      await _launch(t, c, b);
+      await _recovery(t);
+      expect(find.text('待恢复上传'), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pump();
+      expect(find.text('待恢复上传'), findsOneWidget);
+      await t.pump(const Duration(seconds: 10));
+      await t.pump(const Duration(milliseconds: 300));
+      expect(find.text('暂时无法读取待恢复上传。'), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text('传输中心'), findsOneWidget);
+      late.complete([b.row()]);
+      await t.pumpAndSettle();
+      expect(c.enqueues, 0);
+      expect(b.begins, 0);
+      expect(b.marks, 0);
+    },
+  );
 }
