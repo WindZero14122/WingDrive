@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"time"
 
@@ -113,6 +114,12 @@ func (f *familyAPI) familyBatch() batchTaskClient {
 
 func (b batchTaskClient) create(ctx context.Context, kind string, params url.Values) (string, error) {
 	var created batchTaskResponse
+	if pkg.IsCheckedTransfer(ctx) {
+		if err := b.invoker.PostScopedOnce(ctx, b.scope, "/batch/createBatchTask.action", params, &created); err != nil || created.TaskID == "" {
+			return "", pkg.ErrTransferUncertain
+		}
+		return created.TaskID, nil
+	}
 	if err := b.invoker.PostScopedContext(ctx, b.scope, "/batch/createBatchTask.action", nil, params, &created); err != nil {
 		return "", err
 	}
@@ -122,7 +129,14 @@ func (b batchTaskClient) create(ctx context.Context, kind string, params url.Val
 	return created.TaskID, nil
 }
 
-func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) error {
+func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) (err error) {
+	if pkg.IsCheckedTransfer(ctx) {
+		defer func() {
+			if err != nil && !errors.Is(err, fs.ErrExist) {
+				err = pkg.ErrTransferUncertain
+			}
+		}()
+	}
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		var query url.Values
@@ -137,6 +151,9 @@ func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) error {
 		observeTask(ctx, response)
 		switch {
 		case response.TaskStatus == taskConflict:
+			if pkg.IsCheckedTransfer(ctx) {
+				return fs.ErrExist
+			}
 			if b.conflict == ConflictError {
 				return fmt.Errorf("目标目录存在同名文件: 成功 %d, 失败 %d, 跳过 %d", response.SucceededCount, response.FailedCount, response.SkipCount)
 			}

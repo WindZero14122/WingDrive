@@ -9,6 +9,15 @@ import (
 )
 
 var ErrChanged = errors.New("selection changed")
+var ErrTransferUncertain = errors.New("checked transfer outcome uncertain")
+
+type checkedTransferContextKey struct{}
+
+// IsCheckedTransfer reports whether this is a non-replayable checked transfer.
+func IsCheckedTransfer(ctx context.Context) bool {
+	checked, _ := ctx.Value(checkedTransferContextKey{}).(bool)
+	return checked
+}
 
 type Selection struct{ Name, ID string }
 
@@ -24,7 +33,7 @@ func (f *FS) ApplyCheckedTransfer(ctx context.Context, op, dir string, selected 
 	if (op != "copy" && op != "move") || expectedTargetID == "" {
 		return fs.ErrInvalid
 	}
-	return f.applySelection(ctx, op, dir, []Selection{selected}, to, target, expectedTargetID)
+	return f.applySelection(context.WithValue(ctx, checkedTransferContextKey{}, true), op, dir, []Selection{selected}, to, target, expectedTargetID)
 }
 
 func (f *FS) applySelection(ctx context.Context, op, dir string, selected []Selection, to *FS, target, expectedTargetID string) error {

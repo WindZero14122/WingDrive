@@ -219,3 +219,38 @@ func (i *Invoker) PostScopedContext(ctx context.Context, scope Scope, path strin
 	req = WithScope(req, scope)
 	return i.Do(req, data, 3)
 }
+
+// PostScopedOnce never refreshes/reissues an ambiguous mutation or follows a
+// response redirect. Disable request body replay and do not dump the request.
+func (i *Invoker) PostScopedOnce(ctx context.Context, scope Scope, path string, params url.Values, data any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.url+path, strings.NewReader(params.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json;charset=UTF-8")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.GetBody = nil
+	req = WithScope(req, scope)
+	if i.prepare != nil {
+		if err := i.prepare(req); err != nil {
+			return err
+		}
+	}
+	client := *i.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("status code: %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(data); err != nil {
+		return err
+	}
+	if rsp, ok := data.(OkRsp); ok && !rsp.IsSuccess() {
+		return rsp
+	}
+	return nil
+}

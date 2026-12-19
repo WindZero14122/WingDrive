@@ -184,6 +184,8 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 				message = "文件过大或格式不支持，请下载后打开"
 			case errors.Is(err, errPins):
 				message = "收藏未保存，请检查是否在其他窗口更改了登录状态或收藏，并重启客户端"
+			case errors.Is(err, drive.ErrTransferUncertain):
+				message = "未能确认操作结果。请刷新相关目录核对，不要直接重试。"
 			case errors.Is(err, drive.ErrChanged):
 				message = "文件已变化，请刷新后重新选择"
 			case errors.Is(err, fs.ErrInvalid):
