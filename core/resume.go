@@ -134,7 +134,7 @@ func resumeFile(ctx context.Context, t *transfer, digest string, open func(int64
 	if t.replace != nil {
 		return os.Rename(part, t.Local)
 	}
-	if err := publish(part, t.Local); err != nil {
+	if err := publishDownload(part, t.Local); err != nil {
 		return err
 	}
 	_ = os.Remove(part)

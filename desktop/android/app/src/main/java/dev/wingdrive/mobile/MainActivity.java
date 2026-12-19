@@ -1,5 +1,6 @@
 package dev.wingdrive.mobile;
 
+import android.content.Intent;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.AtomicFile;
@@ -23,8 +24,14 @@ public final class MainActivity extends FlutterActivity {
     private static final String ALIAS = "wingdrive.v1";
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
 
+    private Documents documents;
+    private MethodChannel documentsChannel;
+
     @Override public void configureFlutterEngine(FlutterEngine engine) {
         super.configureFlutterEngine(engine);
+        documents = new Documents(this, IO);
+        documentsChannel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "wingdrive/documents");
+        documentsChannel.setMethodCallHandler(documents);
         new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "wingdrive/mobile")
             .setMethodCallHandler((call, result) -> {
                 if (!call.method.equals("bootstrap")) { result.notImplemented(); return; }
@@ -42,6 +49,19 @@ public final class MainActivity extends FlutterActivity {
                     } catch (Exception e) { result.error("storage", "无法解锁本机存储", null); }
                 });
             });
+    }
+
+    @Override public void cleanUpFlutterEngine(FlutterEngine engine) {
+        if (documents != null) documents.close();
+        if (documentsChannel != null) documentsChannel.setMethodCallHandler(null);
+        documents = null;
+        documentsChannel = null;
+        super.cleanUpFlutterEngine(engine);
+    }
+
+    @Override protected void onActivityResult(int code, int status, Intent data) {
+        if (documents != null && documents.complete(code, status, data)) return;
+        super.onActivityResult(code, status, data);
     }
 
     private static byte[] dataKey(File root) throws Exception {

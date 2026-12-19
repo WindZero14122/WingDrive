@@ -1,6 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
 import 'core.dart';
+part 'mobile_downloads.dart';
 
 void main() => runApp(const MobileDrive());
 
@@ -30,6 +35,7 @@ class _Browser extends StatefulWidget {
 
 class _BrowserState extends State<_Browser> {
   Core? core;
+  final Set<(String, String, String)> unconfirmedDownloads = {};
   bool signed = false, busy = false;
   String? qr, error;
   String family = '', path = '.';
@@ -50,6 +56,7 @@ class _BrowserState extends State<_Browser> {
   Future<void> connect() async {
     core?.close();
     final c = core = widget.create();
+    unconfirmedDownloads.clear();
     setState(() {
       busy = true;
       signed = false;
@@ -330,6 +337,11 @@ class _BrowserState extends State<_Browser> {
           ),
           actions: [
             IconButton(
+              tooltip: '传输中心',
+              onPressed: busy ? null : showDownloads,
+              icon: const Icon(Icons.swap_vert),
+            ),
+            IconButton(
               tooltip: '刷新',
               onPressed: busy ? null : () => load(family, path),
               icon: const Icon(Icons.refresh),
@@ -416,7 +428,15 @@ class _BrowserState extends State<_Browser> {
                         subtitle: Text(
                           '${row['Modified']}${dir ? '' : '  ·  ${row['Size']} B'}',
                         ),
-                        trailing: dir ? const Icon(Icons.chevron_right) : null,
+                        trailing: dir
+                            ? const Icon(Icons.chevron_right)
+                            : IconButton(
+                                tooltip: '下载到应用',
+                                onPressed: busy
+                                    ? null
+                                    : () => requestDownload(row),
+                                icon: const Icon(Icons.download_outlined),
+                              ),
                         onTap: () => open(row),
                       );
                     },
