@@ -84,5 +84,19 @@ func (q *transferQueue) writeSnapshot(saved queueSnapshot) error {
 	if err != nil || len(raw) > mobileLimit {
 		return errQueue
 	}
-	return writeAtomic(q.file, raw)
+	if err := writeAtomic(q.file, raw); err != nil {
+		return err
+	}
+	if len(saved.AndroidCompletions) == 0 {
+		return nil
+	}
+	return syncAndroidProofParent(q.file)
+}
+func syncAndroidProofParent(file string) error {
+	dir, err := os.Open(filepath.Dir(file))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }

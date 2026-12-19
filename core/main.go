@@ -19,6 +19,10 @@ import (
 )
 
 type request struct {
+	Account, Key                    string
+	StagedIdentity, ContentSha256   string
+	Size                            int64
+	ProofID                         string
 	SourceOnly                      bool
 	PreviewIdentity                 string
 	Offset, Count                   int
@@ -219,10 +223,10 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	if s.disk != nil && (r.Op == "logout" || r.Op == "switchAccount" || r.Op == "addAccount" || r.Op == "restore" || r.Op == "login") {
 		return nil, errMounted
 	}
-	if r.Op != "bulkSourcePreview" && r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
+	if !isAndroidCompletionRPC(r.Op) && r.Op != "bulkSourcePreview" && r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
 		s.bin = nil
 	}
-	if r.Op != "bulkSourcePreview" && r.Op != "saveShare" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
+	if !isAndroidCompletionRPC(r.Op) && r.Op != "bulkSourcePreview" && r.Op != "saveShare" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
 		s.pendingShare = nil
 	}
 	timeout := 45 * time.Second
@@ -390,7 +394,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		}
 		return nil, openLocal(name, reveal)
 	case "backups", "addBackup", "scanBackup", "pauseBackup", "resumeBackup", "removeBackup", "reverseSync",
-		"jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "retryFailedUploads", "limits", "setLimits", "keepBoth", "skip", "replace", "bulkStart", "bulkSourceStart", "bulkList", "bulkDetail", "bulkPause", "bulkResume", "bulkItem", "bulkDiscard":
+		"androidUploadCompletionProof", "androidUploadCompletionAck", "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "retryFailedUploads", "limits", "setLimits", "keepBoth", "skip", "replace", "bulkStart", "bulkSourceStart", "bulkList", "bulkDetail", "bulkPause", "bulkResume", "bulkItem", "bulkDiscard":
 		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {

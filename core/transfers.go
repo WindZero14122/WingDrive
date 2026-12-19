@@ -25,6 +25,8 @@ var errDuplicate = errors.New("duplicate destination")
 var errLocalUploadMissing = errors.New("local upload source missing")
 
 type transferSpec struct {
+	StagedIdentity          string `json:",omitempty"`
+	StagedContentSha256     string `json:",omitempty"`
 	Dir                     bool
 	Root, Base              string
 	Upload                  bool
@@ -40,6 +42,7 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
+	StagedMD5                    string           `json:",omitempty"`
 	BulkID                       string           `json:",omitempty"`
 	BulkCommitParent             string           `json:",omitempty"`
 	BulkCommit                   string           `json:",omitempty"`
@@ -59,24 +62,27 @@ type transfer struct {
 	cancel     context.CancelFunc
 }
 type transferQueue struct {
-	bulkErr     error
-	bulk        bulkRuntime
-	cursor      string
-	previous    []transferView
-	store       *queueStore
-	legacyData  []byte
-	backups     []*backupRule
-	mkdir       sync.Mutex
-	limits      limits
-	up, down    pacer
-	traffic     transferTraffic
-	lock        *os.File
-	mu          sync.Mutex
-	file        string
-	items       []*transfer
-	ctx         context.Context
-	credentials []byte
-	dirty       bool
+	owner              string
+	androidProofs      bool
+	androidCompletions []androidCompletionRecord
+	bulkErr            error
+	bulk               bulkRuntime
+	cursor             string
+	previous           []transferView
+	store              *queueStore
+	legacyData         []byte
+	backups            []*backupRule
+	mkdir              sync.Mutex
+	limits             limits
+	up, down           pacer
+	traffic            transferTraffic
+	lock               *os.File
+	mu                 sync.Mutex
+	file               string
+	items              []*transfer
+	ctx                context.Context
+	credentials        []byte
+	dirty              bool
 }
 
 func validToken(s string) bool   { _, err := hex.DecodeString(s); return len(s) == 32 && err == nil }
@@ -86,6 +92,10 @@ func (q *transferQueue) load() error {
 	if err != nil || !saved.Limits.valid() || len(saved.Items) > maxJobs || len(saved.Backups) > 8 {
 		return errQueue
 	}
+	if !validAndroidCompletionLedger(q.owner, saved.AndroidCompletions) || !q.androidProofs && len(saved.AndroidCompletions) != 0 {
+		return errQueue
+	}
+	q.androidCompletions = saved.AndroidCompletions
 	q.items, q.limits, q.backups = saved.Items, saved.Limits, saved.Backups
 	for _, b := range q.backups {
 		if b == nil || !validToken(b.ID) || !filepath.IsAbs(b.Local) || b.Identity == "" || b.Files == nil {
@@ -122,9 +132,10 @@ func (q *transferQueue) load() error {
 }
 
 type queueSnapshot struct {
-	Backups []*backupRule `json:",omitempty"`
-	Items   []*transfer   `json:",omitempty"`
-	Limits  limits
+	AndroidCompletions []androidCompletionRecord `json:",omitempty"`
+	Backups            []*backupRule             `json:",omitempty"`
+	Items              []*transfer               `json:",omitempty"`
+	Limits             limits
 }
 
 func (q *transferQueue) save() error {
@@ -132,7 +143,7 @@ func (q *transferQueue) save() error {
 	if q.limits.Parallel == 0 {
 		q.limits.Parallel = 3
 	}
-	if q.writeSnapshot(queueSnapshot{Items: q.items, Limits: q.limits, Backups: q.backups}) != nil {
+	if q.writeSnapshot(queueSnapshot{Items: q.items, Limits: q.limits, Backups: q.backups, AndroidCompletions: q.androidCompletions}) != nil {
 		return errQueue
 	}
 	q.dirty = false
@@ -171,7 +182,7 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 		if !validToken(s.store.queueID) {
 			return nil, errQueue
 		}
-		q := &transferQueue{ctx: parent, file: filepath.Join(filepath.Dir(s.store.file), "tasks-"+s.store.queueID+".dpapi")}
+		q := &transferQueue{ctx: parent, owner: s.store.queueID, androidProofs: androidProofPlatform(), file: filepath.Join(filepath.Dir(s.store.file), "tasks-"+s.store.queueID+".dpapi")}
 		lock, err := queueLock(q.file + ".lock")
 		if err != nil {
 			return nil, errQueue
@@ -185,6 +196,19 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 		s.queue = q
 	}
 	q := s.queue
+	if isAndroidCompletionRPC(r.Op) {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if q.owner != s.store.queueID {
+			return nil, errQueue
+		}
+		if q.androidProofs && q.dirty {
+			if err := q.save(); err != nil {
+				return nil, err
+			}
+		}
+		return q.androidCompletionRPC(r, q.save)
+	}
 	if strings.HasPrefix(r.Op, "bulk") {
 		if q.bulkErr != nil {
 			return nil, errBulkStorage
@@ -322,6 +346,9 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 			return fs.ErrInvalid
 		}
 		spec.Local = filepath.Clean(spec.Local)
+		if q.androidProofs && q.androidStageReserved(next, spec) {
+			return errDuplicate
+		}
 		t := &transfer{BackupID: backup, transferView: transferView{transferSpec: spec, State: "queued"}}
 		if b := q.rule(backup); b != nil {
 			t.BackupFolder, t.BackupIdentity = b.Local, b.Identity
@@ -335,12 +362,17 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 			if info.IsDir() != t.Dir || !t.Dir && !info.Mode().IsRegular() || !validLeaf(filepath.Base(t.Local)) {
 				return fs.ErrInvalid
 			}
+			if t.StagedIdentity != "" || t.StagedContentSha256 != "" {
+				if !q.androidProofs || backup != "" || t.Dir || spec.Size != info.Size() || !lowerHexToken(t.StagedIdentity, 64) || !lowerHexToken(t.StagedContentSha256, 64) || !q.verifyAndroidStage(t, info) {
+					return fs.ErrInvalid
+				}
+			}
 			t.Size = info.Size()
 			if t.Dir {
 				t.Size = 0
 			}
 			t.Modified = info.ModTime().UnixNano()
-		} else if t.ID == "" || t.Path == "." {
+		} else if t.ID == "" || t.Path == "." || t.StagedIdentity != "" || t.StagedContentSha256 != "" {
 			return fs.ErrInvalid
 		}
 		target := t.destination()
@@ -550,6 +582,7 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 
 // Takes the selected account drive; tests use a read-only synthetic receipt backend.
 func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer, err error) {
+	var receiptID string
 	if err == nil && t.BackupID != "" {
 		if identity, e := backupIdentity(t.BackupFolder); e != nil || identity != t.BackupIdentity {
 			err = errBackupRoot
@@ -567,7 +600,11 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 			}
 		}
 	} else if err == nil && t.ReceiptPending {
-		_, err = reconcileOrdinaryUploadReceipt(ctx, d, t)
+		var receipt drive.Entry
+		receipt, err = reconcileOrdinaryUploadReceipt(ctx, d, t)
+		if err == nil {
+			receiptID = receipt.ID()
+		}
 	} else {
 		if err == nil && t.BulkID != "" {
 			err = q.bulk.verifySource(t)
@@ -582,7 +619,7 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 		}
 		if err == nil && !t.Dir {
 			if t.Upload {
-				err = q.upload(ctx, d, t)
+				err = q.upload(ctx, d, t, &receiptID)
 			} else {
 				err = q.download(ctx, d, t)
 			}
@@ -597,6 +634,9 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 	var conflict *collision
 	switch {
 	case err == nil:
+		if receiptID != "" {
+			q.retainAndroidCompletion(t, receiptID)
+		}
 		t.State = "done"
 		if t.Upload && t.TwoWay && t.ReceiptPending {
 			// Recovery proved the same digest as the normal upload path.
@@ -690,23 +730,28 @@ func transferMessage(err error) string {
 
 // A persisted ordinary commit intent is read-only until positively reconciled.
 // Keep the digest immutable even if the uploader accidentally calls this twice.
-func (q *transferQueue) recordUploadCommit(t *transfer, digest, parent string) error {
+func (q *transferQueue) recordUploadCommit(t *transfer, digest, parent string, staged ...string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if !t.Upload || t.Dir || t.BulkID != "" || t.ReceiptPending || !validToken(digest) || !validReceiptParent(parent) {
 		return errQueue
 	}
 	oldCheckpoint, oldParent, wasDirty := t.Checkpoint, t.ReceiptParent, q.dirty
+	oldStage := t.StagedMD5
+	if len(staged) > 0 {
+		t.StagedMD5 = staged[0]
+	}
 	t.ReceiptPending, t.ReceiptParent = true, parent
 	t.Checkpoint.MD5 = digest // Fast/instant uploads need not checkpoint their parts.
 	if err := q.save(); err != nil {
 		t.ReceiptPending, t.ReceiptParent, t.Checkpoint, q.dirty = false, oldParent, oldCheckpoint, wasDirty
+		t.StagedMD5 = oldStage
 		return err
 	}
 	return nil
 }
 
-func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) error {
+func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer, receiptID *string) error {
 	info, err := os.Lstat(t.Local)
 	if err != nil {
 		return localUploadError(err)
@@ -739,6 +784,7 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 			return err
 		}
 	}
+	var stageDigest string
 	ctx = app.BeforeUploadCommit(ctx, check)
 	if t.BulkID != "" {
 		ctx = app.OnUploadCommitIntent(ctx, func(digest string) error {
@@ -757,7 +803,15 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		})
 	} else {
 		ctx = app.OnUploadCommitIntent(ctx, func(digest string) error {
-			return q.recordUploadCommit(t, digest, parentID)
+			if t.StagedIdentity != "" && (stageDigest == "" || !strings.EqualFold(stageDigest, digest)) {
+				return app.ErrSourceChanged
+			}
+			if t.replace != nil {
+				// A previous same-content entry is not enough evidence that
+				// a replacement committed. Keep this local stage.
+				return q.recordUploadCommit(t, digest, parentID)
+			}
+			return q.recordUploadCommit(t, digest, parentID, stageDigest)
 		})
 	}
 	ctx = app.TrackUpload(ctx, t.Checkpoint, func(cp app.UploadCheckpoint) error {
@@ -783,6 +837,13 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		opened.Size() != t.Size || opened.ModTime().UnixNano() != t.Modified {
 		return app.ErrSourceChanged
 	}
+	if t.StagedIdentity != "" {
+		var ok bool
+		stageDigest, ok = q.androidStageDigest(ctx, t, file, opened)
+		if !ok {
+			return app.ErrSourceChanged
+		}
+	}
 	if guardedTarget {
 		entry, err = d.PutObserved(ctx, dest, file, opened.Size(), options,
 			func(parent, leaf drive.Entry, statErr error) error {
@@ -804,6 +865,9 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	}
 	if entry.Size() != t.Size || t.Checkpoint.MD5 != "" && contentMD5(entry) != "" && !strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry)) {
 		return errIntegrity
+	}
+	if t.BulkID == "" && receiptID != nil {
+		*receiptID = entry.ID()
 	}
 	if t.TwoWay {
 		q.mu.Lock()
