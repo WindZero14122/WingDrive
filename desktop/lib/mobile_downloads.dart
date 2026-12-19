@@ -95,6 +95,7 @@ extension _BrowserDownloads on _BrowserState {
         MaterialPageRoute(
           builder: (_) => _DownloadsPage(
             client: client,
+            spaces: Map.of(spaces),
             isCurrent: () => mounted && signed && identical(core, client),
           ),
         ),
@@ -201,15 +202,22 @@ extension _BrowserDownloads on _BrowserState {
 }
 
 class _DownloadsPage extends StatefulWidget {
-  const _DownloadsPage({required this.client, required this.isCurrent});
+  const _DownloadsPage({
+    required this.client,
+    required this.isCurrent,
+    required this.spaces,
+  });
   final Core client;
   final bool Function() isCurrent;
+  final Map<String, String> spaces;
   @override
   State<_DownloadsPage> createState() => _DownloadsPageState();
 }
 
 class _DownloadsPageState extends State<_DownloadsPage> {
   List<_DownloadJob> jobs = [];
+  List<_UploadJob> uploads = [];
+  bool uploadReadFailed = false;
   bool busy = false;
   String? notice;
   Timer? poll;
@@ -227,7 +235,9 @@ class _DownloadsPageState extends State<_DownloadsPage> {
 
   void _nextPoll() {
     poll?.cancel();
-    if (mounted && widget.isCurrent() && jobs.any((j) => j.active)) {
+    if (mounted &&
+        widget.isCurrent() &&
+        (jobs.any((j) => j.active) || uploads.any((j) => j.active))) {
       poll = Timer(const Duration(seconds: 3), refresh);
     }
   }
@@ -240,11 +250,18 @@ class _DownloadsPageState extends State<_DownloadsPage> {
       notice = null;
     });
     try {
-      final next = _DownloadJob.snapshot(
-        await widget.client.call('jobs').timeout(_downloadDeadline),
-      );
+      final snapshot = await widget.client
+          .call('jobs')
+          .timeout(_downloadDeadline);
       if (!mounted || !widget.isCurrent()) return;
-      jobs = next;
+      jobs = _DownloadJob.snapshot(snapshot);
+      try {
+        uploads = _UploadJob.snapshot(snapshot);
+        uploadReadFailed = false;
+      } catch (_) {
+        uploads = [];
+        uploadReadFailed = true;
+      }
     } catch (_) {
       if (mounted) notice = '暂时无法读取下载记录，请刷新';
     } finally {
@@ -252,6 +269,20 @@ class _DownloadsPageState extends State<_DownloadsPage> {
       // Retry only safe reads, and only after a successful active snapshot.
       if (notice == null) _nextPoll();
     }
+  }
+
+  Future<void> showRecovery() async {
+    if (busy || !widget.isCurrent()) return;
+    poll?.cancel();
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => _UploadRecoveryPage(
+          _UploadSession(widget.client, () => mounted && widget.isCurrent()),
+          widget.spaces,
+        ),
+      ),
+    );
+    if (mounted && widget.isCurrent()) await refresh();
   }
 
   Future<void> save(_DownloadJob item) async {
@@ -302,6 +333,11 @@ class _DownloadsPageState extends State<_DownloadsPage> {
       title: const Text('传输中心'),
       actions: [
         IconButton(
+          tooltip: '待恢复上传',
+          onPressed: busy ? null : showRecovery,
+          icon: const Icon(Icons.history),
+        ),
+        IconButton(
           tooltip: '刷新下载',
           onPressed: busy ? null : refresh,
           icon: const Icon(Icons.refresh),
@@ -313,8 +349,37 @@ class _DownloadsPageState extends State<_DownloadsPage> {
         children: [
           if (busy) const LinearProgressIndicator(),
           if (notice != null) ListTile(title: Text(notice!)),
-          if (jobs.isEmpty && !busy && notice == null)
+          if (uploadReadFailed) const ListTile(title: Text('暂时无法读取上传记录')),
+          if (jobs.isEmpty &&
+              uploads.isEmpty &&
+              !busy &&
+              notice == null &&
+              !uploadReadFailed)
             const WingDriveEmpty(label: '暂无下载', icon: Icons.download_outlined),
+          for (final job in uploads.reversed)
+            Padding(
+              key: ValueKey('upload:${job.key}'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: WingDrivePanel(
+                padding: EdgeInsets.zero,
+                child: ListTile(
+                  leading: Icon(
+                    Icons.upload_file_outlined,
+                    color: job.state == 'failed'
+                        ? Theme.of(context).colorScheme.error
+                        : Theme.of(context).colorScheme.primary,
+                  ),
+                  title: Text(
+                    job.name,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '上传 · ${jobLabels[job.state] ?? '等待确认'} · ${job.done} / ${job.size} B',
+                  ),
+                ),
+              ),
+            ),
           for (final job in jobs.reversed)
             Padding(
               key: ValueKey(job.key),
