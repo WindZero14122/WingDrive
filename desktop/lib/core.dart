@@ -1,7 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/services.dart';
+
+// Platform-channel typed lists may be unmodifiable. Wipe only the owned copy.
+Uint8List takeMobileBootstrapKey(Map<String, dynamic> config) {
+  final key = config.remove('key');
+  if (key is! Uint8List || key.length != 32) {
+    throw const FormatException('Invalid mobile bootstrap key');
+  }
+  return Uint8List.fromList(key);
+}
 
 class CoreCommandError implements Exception {
   const CoreCommandError(this.code, this.message);
@@ -25,9 +35,8 @@ class Core {
   }
 
   Future<void> start() async {
-    final file = File(
-      Platform.resolvedExecutable,
-    ).parent.uri.resolve('wing-core.exe');
+    final file = File(Platform.resolvedExecutable).parent.uri
+        .resolve('wing-core.exe');
     final p = Platform.isAndroid
         ? await _android()
         : await Process.start(file.toFilePath(), []);
@@ -72,14 +81,12 @@ class Core {
   }
 
   Future<Process> _android() async {
-    final config = (await const MethodChannel(
-      'wingdrive/mobile',
-    ).invokeMapMethod<String, dynamic>('bootstrap'))!;
+    final config = (await const MethodChannel('wingdrive/mobile')
+        .invokeMapMethod<String, dynamic>('bootstrap'))!;
     final root = config['root'] as String;
-    final key = config['key'] as Uint8List;
+    final key = takeMobileBootstrapKey(config);
     Process? child;
     try {
-      if (key.length != 32) throw const FormatException();
       child = await Process.start(
         config['exe'] as String,
         [],
