@@ -77,6 +77,23 @@ func (f *FS) statContext(ctx context.Context, name string) (Entry, error) {
 	return entry, nil
 }
 
+// ReadCheckedDirectory returns children of exactly the directory Entry whose
+// ID is reported. It does not consult or fill the ordinary listing cache.
+func (f *FS) ReadCheckedDirectory(ctx context.Context, name string) (string, []Entry, error) {
+	dir, err := f.StatContext(ctx, name)
+	if err != nil {
+		return "", nil, err
+	}
+	if !dir.IsDir() || dir.ID() == "" {
+		return "", nil, fs.ErrInvalid
+	}
+	entries, err := f.backend.List(ctx, dir, All)
+	if err != nil {
+		return "", nil, err
+	}
+	return dir.ID(), entries, nil
+}
+
 func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
 	return f.ReadDirContext(context.Background(), name)
 }

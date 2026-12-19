@@ -86,7 +86,7 @@ extension _BrowserFileTransfer on _BrowserState {
               },
             )
             .timeout(_downloadDeadline);
-      } on TimeoutException {
+      } catch (_) {
         throw '未收到确认。请先刷新相关目录核对，不要直接重试。';
       }
       completed = true;
@@ -189,9 +189,7 @@ class _TransferPickerState extends State<_TransferPicker> {
         (result['ID'] as String).isEmpty ||
         (expected != null && expected != result['ID']))
       throw const FormatException();
-    final rows = await action.client
-        .call('list', family: family, path: path)
-        .timeout(_downloadDeadline);
+    final rows = result['Items'];
     await action.check(widget.owner);
     if (rows is! List || rows.any((item) => item is! Map))
       throw const FormatException();

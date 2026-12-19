@@ -6,6 +6,8 @@ import 'mobile_test.dart' show FakeMobile;
 class TransferCore extends FakeMobile {
   String owner = 'stable-account';
   bool wrongIdentity = false;
+  bool failAfterSubmission = false;
+  int destinationLists = 0;
   final writes = <(String, String, String, Map<String, dynamic>)>[];
   @override
   Future<dynamic> call(
@@ -16,6 +18,7 @@ class TransferCore extends FakeMobile {
     Map<String, dynamic> options = const {},
     void Function(String)? onCode,
   }) async {
+    if (op == 'list' && family == '7') destinationLists++;
     if (op == 'accounts')
       return [
         {'Current': true, 'ID': owner},
@@ -26,10 +29,12 @@ class TransferCore extends FakeMobile {
         'Family': wrongIdentity ? 'wrong' : family,
         'Path': path,
         'ID': '$family:$path',
+        'Items': <Map<String, Object?>>[],
       };
     }
     if (op == 'copyChecked' || op == 'moveChecked') {
       writes.add((op, family, path, options));
+      if (failAfterSubmission) throw StateError("private provider response");
       return null;
     }
     return super.call(
@@ -73,6 +78,7 @@ void main() {
       expect(find.textContaining('目标：家庭云 · /'), findsOneWidget);
       expect(c.writes, isEmpty);
       await _tap(t, find.widgetWithText(FilledButton, '确认复制'));
+      expect(c.destinationLists, 0);
       expect(c.writes.length, 1);
       final call = c.writes.single;
       expect((call.$1, call.$2, call.$3), ('copyChecked', '', 'Agent Space'));
@@ -110,4 +116,20 @@ void main() {
     expect(find.text('复制到此处'), findsNothing);
     expect(c.writes, isEmpty);
   });
+
+  testWidgets(
+    'ambiguous submit error uses safe refresh message and never replays',
+    (t) async {
+      final c = TransferCore()..failAfterSubmission = true;
+      await _start(t, c, '复制');
+      await _tap(t, find.text('家庭云').last);
+      await _tap(t, find.text('复制到此处'));
+      await _tap(t, find.widgetWithText(FilledButton, '确认复制'));
+      expect(find.textContaining('先刷新相关目录核对'), findsOneWidget);
+      expect(find.textContaining('private provider response'), findsNothing);
+      await t.pump(const Duration(seconds: 30));
+      expect(c.writes.length, 1);
+      expect(c.destinationLists, 0);
+    },
+  );
 }

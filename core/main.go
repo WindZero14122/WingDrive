@@ -461,14 +461,21 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	switch r.Op {
 	case "directoryIdentity", "copyChecked", "moveChecked":
 		if r.Op == "directoryIdentity" {
-			dir, err := d.StatContext(ctx, r.Path)
+			id, entries, err := d.ReadCheckedDirectory(ctx, r.Path)
 			if err != nil {
 				return nil, err
 			}
-			if !dir.IsDir() || dir.ID() == "" {
-				return nil, fs.ErrInvalid
+			items := make([]item, 0, len(entries))
+			for _, entry := range entries {
+				if entry == nil {
+					return nil, fs.ErrInvalid
+				}
+				items = append(items, item{ID: entry.ID(), Name: entry.Name(), Dir: entry.IsDir()})
 			}
-			return struct{ Family, Path, ID string }{r.Family, r.Path, dir.ID()}, nil
+			return struct {
+				Family, Path, ID string
+				Items            []item
+			}{r.Family, r.Path, id, items}, nil
 		}
 		if r.TargetFamily == nil || r.ExpectedTargetID == "" || len(r.Selected) != 1 {
 			return nil, fs.ErrInvalid
