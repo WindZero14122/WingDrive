@@ -16,6 +16,7 @@ import 'dart:io'
     show Directory, FileSystemEntity, FileSystemEntityType, FileSystemEvent;
 
 import 'transfer_speed.dart';
+import 'sidebar_navigation_viewport.dart';
 
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -638,7 +639,7 @@ class _DriveState extends State<Drive> with WindowListener {
               child: FittedBox(fit: BoxFit.scaleDown, child: brand()),
             ),
             Expanded(
-              child: ListView(
+              child: SidebarNavigationViewport(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 children: [
                   for (final s in spaces.entries)
