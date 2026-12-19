@@ -221,6 +221,8 @@ class _DownloadsPageState extends State<_DownloadsPage> {
   bool busy = false;
   String? notice;
   Timer? poll;
+  final speed = MobileTransferSpeed();
+  final elapsed = Stopwatch()..start();
   @override
   void initState() {
     super.initState();
@@ -251,19 +253,29 @@ class _DownloadsPageState extends State<_DownloadsPage> {
     });
     try {
       final snapshot = await widget.client
-          .call('jobs')
+          .call('jobs', options: const {'Delta': true, 'Cursor': ''})
           .timeout(_downloadDeadline);
       if (!mounted || !widget.isCurrent()) return;
-      jobs = _DownloadJob.snapshot(snapshot);
+      // Empty cursor requests Full together with account-wide body counters.
+      // Legacy cores can still supply the old list without counters.
+      final rows = snapshot is Map ? snapshot['Full'] : snapshot;
+      jobs = _DownloadJob.snapshot(rows);
       try {
-        uploads = _UploadJob.snapshot(snapshot);
+        uploads = _UploadJob.snapshot(rows);
         uploadReadFailed = false;
       } catch (_) {
         uploads = [];
         uploadReadFailed = true;
       }
+      speed.record(
+        snapshot,
+        elapsed.elapsedMilliseconds,
+        uploading: !uploadReadFailed && uploads.any((j) => j.active),
+        downloading: jobs.any((j) => j.active),
+      );
     } catch (_) {
-      if (mounted) notice = '暂时无法读取下载记录，请刷新';
+      speed.reset();
+      if (mounted && widget.isCurrent()) notice = '暂时无法读取下载记录，请刷新';
     } finally {
       if (mounted) setState(() => busy = false);
       // Retry only safe reads, and only after a successful active snapshot.
@@ -347,6 +359,11 @@ class _DownloadsPageState extends State<_DownloadsPage> {
     body: SafeArea(
       child: ListView(
         children: [
+          if (widget.isCurrent())
+            ListTile(
+              title: Text('上传 ${speed.uploadLabel}'),
+              subtitle: Text('下载 ${speed.downloadLabel}'),
+            ),
           if (busy) const LinearProgressIndicator(),
           if (notice != null) ListTile(title: Text(notice!)),
           if (uploadReadFailed) const ListTile(title: Text('暂时无法读取上传记录')),

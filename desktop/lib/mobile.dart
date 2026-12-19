@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'core.dart';
 import 'job_status.dart';
+import 'mobile_transfer_speed.dart';
 import 'wingdrive_ui.dart';
 part 'mobile_downloads.dart';
 part 'mobile_uploads.dart';
