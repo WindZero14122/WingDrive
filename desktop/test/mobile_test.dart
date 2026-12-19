@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wingdrive/core.dart';
 import 'package:wingdrive/mobile.dart';
+import 'package:wingdrive/wingdrive_ui.dart';
 
 class FakeMobile extends Core {
   final calls = <String>[];
@@ -19,6 +20,8 @@ class FakeMobile extends Core {
   }) async {
     calls.add('$op:$family:$path');
     switch (op) {
+      case 'jobs':
+        return const [];
       case 'restore':
         return restored;
       case 'login':
@@ -106,4 +109,115 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Agent Space'), findsOneWidget);
   });
+  testWidgets('phone drawer and wide tablet sidebar share themed file rows', (
+    t,
+  ) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(360, 740);
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final fake = FakeMobile();
+    await t.pumpWidget(MobileDrive(create: () => fake));
+    await t.pumpAndSettle();
+    expect(find.byType(WingDriveBreadcrumb), findsOneWidget);
+    expect(find.byType(WingDriveFileRow), findsOneWidget);
+    expect(find.byType(DrawerButton), findsOneWidget);
+    await t.tap(find.byType(DrawerButton));
+    await t.pumpAndSettle();
+    expect(find.text('WingDrive'), findsOneWidget);
+    await t.tap(find.widgetWithText(ListTile, '文件'));
+    await t.pumpAndSettle();
+    expect(find.text('WingDrive'), findsNothing);
+    await t.tap(find.text('Agent Space'));
+    await t.pumpAndSettle();
+    expect(find.text('sample.txt'), findsOneWidget);
+
+    t.view.physicalSize = const Size(1024, 780);
+    await t.pumpAndSettle();
+    expect(find.text('WingDrive'), findsOneWidget);
+    expect(find.byType(DrawerButton), findsNothing);
+    expect(find.text('sample.txt'), findsOneWidget);
+    await t.tap(find.widgetWithText(ListTile, '文件'));
+    await t.pumpAndSettle();
+    expect(find.text('Agent Space'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets(
+    'dark theme uses platform brightness without losing transfer entry',
+    (t) async {
+      final platform = t.binding.platformDispatcher;
+      platform.platformBrightnessTestValue = Brightness.dark;
+      addTearDown(platform.clearPlatformBrightnessTestValue);
+      final fake = FakeMobile();
+      await t.pumpWidget(MobileDrive(create: () => fake));
+      await t.pumpAndSettle();
+      final breadcrumb = t.element(find.byType(WingDriveBreadcrumb));
+      expect(Theme.of(breadcrumb).brightness, Brightness.dark);
+      await t.tap(find.byTooltip('传输中心'));
+      await t.pumpAndSettle();
+      expect(find.text('暂无下载'), findsOneWidget);
+      expect(find.byType(WingDriveEmpty), findsOneWidget);
+      expect(t.takeException(), isNull);
+    },
+  );
+  testWidgets('compact nested folder keeps both back and drawer access', (
+    t,
+  ) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(320, 720);
+    final platform = t.binding.platformDispatcher;
+    platform.textScaleFactorTestValue = 1.5;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    addTearDown(platform.clearTextScaleFactorTestValue);
+    final fake = FakeMobile();
+    await t.pumpWidget(MobileDrive(create: () => fake));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Agent Space'));
+    await t.pumpAndSettle();
+
+    expect(find.byType(BackButton), findsOneWidget);
+    expect(find.byType(DrawerButton), findsOneWidget);
+    expect(
+      t.widget<DrawerButton>(find.byType(DrawerButton)).onPressed,
+      isNotNull,
+    );
+    await t.tap(find.byType(DrawerButton));
+    await t.pumpAndSettle();
+    expect(find.text('WingDrive'), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(find.text('WingDrive'), findsNothing);
+    expect(find.text('sample.txt'), findsOneWidget);
+    await t.tap(find.byType(BackButton));
+    await t.pumpAndSettle();
+    expect(find.text('Agent Space'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
+  testWidgets(
+    'resize while drawer is open does not strand nested phone back navigation',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(320, 720);
+      addTearDown(t.view.resetDevicePixelRatio);
+      addTearDown(t.view.resetPhysicalSize);
+      await t.pumpWidget(MobileDrive(create: FakeMobile.new));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Agent Space'));
+      await t.pumpAndSettle();
+      await t.tap(find.byType(DrawerButton));
+      await t.pumpAndSettle();
+      expect(find.text('WingDrive'), findsOneWidget);
+      t.view.physicalSize = const Size(1024, 780);
+      await t.pumpAndSettle();
+      t.view.physicalSize = const Size(320, 720);
+      await t.pumpAndSettle();
+      expect(find.text('sample.txt'), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text('Agent Space'), findsOneWidget);
+      expect(t.takeException(), isNull);
+    },
+  );
 }

@@ -314,20 +314,37 @@ class _DownloadsPageState extends State<_DownloadsPage> {
           if (busy) const LinearProgressIndicator(),
           if (notice != null) ListTile(title: Text(notice!)),
           if (jobs.isEmpty && !busy && notice == null)
-            const ListTile(title: Text('暂无下载')),
+            const WingDriveEmpty(label: '暂无下载', icon: Icons.download_outlined),
           for (final job in jobs.reversed)
-            ListTile(
+            Padding(
               key: ValueKey(job.key),
-              leading: const Icon(Icons.download_outlined),
-              title: Text(job.name),
-              subtitle: Text('${_label(job)} · ${job.done} / ${job.size} B'),
-              trailing: job.complete
-                  ? IconButton(
-                      tooltip: '另存到设备',
-                      onPressed: busy ? null : () => save(job),
-                      icon: const Icon(Icons.save_alt),
-                    )
-                  : null,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: WingDrivePanel(
+                padding: EdgeInsets.zero,
+                child: ListTile(
+                  leading: Icon(
+                    Icons.download_outlined,
+                    color: job.state == 'failed'
+                        ? Theme.of(context).colorScheme.error
+                        : Theme.of(context).colorScheme.primary,
+                  ),
+                  title: Text(
+                    job.name,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '${_label(job)} · ${job.done} / ${job.size} B',
+                  ),
+                  trailing: job.complete
+                      ? IconButton(
+                          tooltip: '另存到设备',
+                          onPressed: busy ? null : () => save(job),
+                          icon: const Icon(Icons.save_alt),
+                        )
+                      : null,
+                ),
+              ),
             ),
         ],
       ),

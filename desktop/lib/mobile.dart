@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'core.dart';
+import 'job_status.dart';
+import 'wingdrive_ui.dart';
 part 'mobile_downloads.dart';
 
 void main() => runApp(const MobileDrive());
@@ -15,13 +17,8 @@ class MobileDrive extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: const Color(0xff1463d6),
-        surface: Colors.white,
-      ),
-      scaffoldBackgroundColor: Colors.white,
-    ),
+    theme: wingDriveTheme(Brightness.light),
+    darkTheme: wingDriveTheme(Brightness.dark),
     home: _Browser(create ?? Core.new),
   );
 }
@@ -37,10 +34,21 @@ class _BrowserState extends State<_Browser> {
   Core? core;
   final Set<(String, String, String)> unconfirmedDownloads = {};
   bool signed = false, busy = false;
+  bool drawerOpen = false;
+  bool? _wasWide;
   String? qr, error;
   String family = '', path = '.';
   Map<String, String> spaces = {'': '个人云'};
   List entries = [];
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final wide = MediaQuery.sizeOf(context).width >= wingDriveTabletWidth;
+    // Removing the phone drawer by resizing need not fire onDrawerChanged.
+    if (_wasWide != wide) drawerOpen = false;
+    _wasWide = wide;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -306,10 +314,12 @@ class _BrowserState extends State<_Browser> {
           ),
         ),
       );
+    final wide = MediaQuery.sizeOf(context).width >= wingDriveTabletWidth;
+    final sidebar = _mobileSidebar();
     return PopScope(
-      canPop: path == '.',
+      canPop: path == '.' || (!wide && drawerOpen),
       onPopInvokedWithResult: (popped, _) {
-        if (!popped && !busy) load(family, parent);
+        if (!popped && !busy && (wide || !drawerOpen)) load(family, parent);
       },
       child: Scaffold(
         appBar: AppBar(
@@ -355,92 +365,92 @@ class _BrowserState extends State<_Browser> {
             ),
           ],
         ),
+        drawer: wide ? null : Drawer(child: sidebar),
+        onDrawerChanged: (open) => setState(() => drawerOpen = open),
         body: SafeArea(
-          child: Column(
+          child: Row(
             children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 18,
-                  vertical: 10,
-                ),
-                child: Row(
+              if (wide) SizedBox(width: 208, child: sidebar),
+              if (wide) const VerticalDivider(width: 1),
+              Expanded(
+                child: Column(
                   children: [
-                    Expanded(
-                      child: Text(
-                        path == '.' ? '全部文件' : path.replaceAll('/', ' / '),
-                        textAlign: TextAlign.left,
-                        overflow: TextOverflow.ellipsis,
-                        maxLines: 1,
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                      child: WingDriveBreadcrumb(
+                        label: path == '.'
+                            ? '全部文件'
+                            : path.replaceAll('/', ' / '),
+                        count: '${entries.length} 项',
+                        action: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!wide && path != '.')
+                              Builder(
+                                builder: (context) => DrawerButton(
+                                  onPressed: () =>
+                                      Scaffold.of(context).openDrawer(),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
-                    Text('${entries.length} 项'),
+                    if (busy)
+                      const LinearProgressIndicator(minHeight: 2)
+                    else
+                      const Divider(height: 2),
+                    if (error != null)
+                      ListTile(
+                        title: Text(error!),
+                        trailing: IconButton(
+                          tooltip: '重新连接',
+                          icon: const Icon(Icons.sync),
+                          onPressed: busy ? null : connect,
+                        ),
+                      ),
+                    Expanded(
+                      child: RefreshIndicator(
+                        onRefresh: () async {
+                          if (!busy) await load(family, path);
+                        },
+                        child: ListView.builder(
+                          key: ValueKey((family, path)),
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          itemCount: entries.isEmpty ? 1 : entries.length,
+                          itemBuilder: (_, i) {
+                            if (entries.isEmpty) {
+                              return busy || error != null
+                                  ? const SizedBox.shrink()
+                                  : const WingDriveEmpty(
+                                      label: '文件夹为空',
+                                      icon: Icons.folder_open,
+                                    );
+                            }
+                            final row = entries[i];
+                            final dir = row['Dir'] as bool;
+                            return WingDriveFileRow(
+                              enabled: !busy,
+                              directory: dir,
+                              title: row['Name'],
+                              detail:
+                                  '${row['Modified']}${dir ? '' : '  ·  ${sizeText(row['Size'])}'}',
+                              action: dir
+                                  ? null
+                                  : IconButton(
+                                      tooltip: '下载到应用',
+                                      onPressed: busy
+                                          ? null
+                                          : () => requestDownload(row),
+                                      icon: const Icon(Icons.download_outlined),
+                                    ),
+                              onOpen: () => open(row),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
                   ],
-                ),
-              ),
-              if (busy)
-                const LinearProgressIndicator(minHeight: 2)
-              else
-                const Divider(height: 2),
-              if (error != null)
-                ListTile(
-                  title: Text(error!),
-                  trailing: IconButton(
-                    tooltip: '重新连接',
-                    icon: const Icon(Icons.sync),
-                    onPressed: connect,
-                  ),
-                ),
-              Expanded(
-                child: RefreshIndicator(
-                  onRefresh: () async {
-                    if (!busy) await load(family, path);
-                  },
-                  child: ListView.builder(
-                    key: ValueKey((family, path)),
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    itemCount: entries.isEmpty ? 1 : entries.length,
-                    itemBuilder: (_, i) {
-                      if (entries.isEmpty)
-                        return Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(36),
-                            child: Text(busy || error != null ? '' : '文件夹为空'),
-                          ),
-                        );
-                      final row = entries[i];
-                      final dir = row['Dir'] as bool;
-                      return ListTile(
-                        enabled: !busy,
-                        leading: Icon(
-                          dir
-                              ? Icons.folder_rounded
-                              : Icons.insert_drive_file_outlined,
-                          size: 34,
-                          color: dir
-                              ? const Color(0xffeba82f)
-                              : const Color(0xff3574be),
-                        ),
-                        title: Text(
-                          row['Name'],
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          '${row['Modified']}${dir ? '' : '  ·  ${row['Size']} B'}',
-                        ),
-                        trailing: dir
-                            ? const Icon(Icons.chevron_right)
-                            : IconButton(
-                                tooltip: '下载到应用',
-                                onPressed: busy
-                                    ? null
-                                    : () => requestDownload(row),
-                                icon: const Icon(Icons.download_outlined),
-                              ),
-                        onTap: () => open(row),
-                      );
-                    },
-                  ),
                 ),
               ),
             ],
@@ -449,4 +459,44 @@ class _BrowserState extends State<_Browser> {
       ),
     );
   }
+
+  Widget _mobileSidebar() => Builder(
+    builder: (context) => Material(
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      child: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          children: [
+            const ListTile(
+              title: Text('WingDrive'),
+              leading: Icon(Icons.cloud_outlined),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_outlined),
+              title: const Text('文件'),
+              selected: path == '.',
+              onTap: busy
+                  ? null
+                  : () {
+                      if (Scaffold.of(context).isDrawerOpen)
+                        Navigator.of(context).pop();
+                      load(family, '.');
+                    },
+            ),
+            ListTile(
+              leading: const Icon(Icons.cloud_queue),
+              title: const Text('切换空间'),
+              onTap: busy
+                  ? null
+                  : () {
+                      if (Scaffold.of(context).isDrawerOpen)
+                        Navigator.of(context).pop();
+                      selectSpace();
+                    },
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
