@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
@@ -39,6 +40,7 @@ final class RecoverableUploads {
     private final Path base, journal;
     private final long maxBytes;
     private final DirectorySync sync;
+    private final Function<BasicFileAttributes, Object> fileIdentity;
 
     interface DirectorySync { void force(Path directory) throws IOException; }
     interface Source { InputStream open() throws IOException; }
@@ -48,7 +50,13 @@ final class RecoverableUploads {
     }
 
     RecoverableUploads(Path privateRoot, DirectorySync sync, long maxBytes) throws IOException {
+        this(privateRoot, sync, maxBytes, BasicFileAttributes::fileKey);
+    }
+
+    RecoverableUploads(Path privateRoot, DirectorySync sync, long maxBytes,
+                       Function<BasicFileAttributes, Object> fileIdentity) throws IOException {
         if (maxBytes < 0 || maxBytes > MAX_BYTES) throw new IOException("Invalid size bound");
+        this.fileIdentity = fileIdentity;
         this.maxBytes = maxBytes;
         this.base = privateRoot.toRealPath();
         this.journal = base.resolve("recoverable-uploads-v1");
@@ -93,37 +101,122 @@ final class RecoverableUploads {
         Path accountFolder = journal.resolve(account);
         createOwnedDirectory(accountFolder);
         String id = UUID.randomUUID().toString();
-        Path slot = Files.createDirectory(accountFolder.resolve(id));
-        Path data = Files.createDirectory(slot.resolve("data"));
-        Path local = data.resolve(name);
-        long size;
-        try (InputStream in = source.open(); FileChannel out = FileChannel.open(local, CREATE_NEW, WRITE)) {
-            if (in == null) throw new IOException("Missing upload data");
-            size = copy(in, out, expected, budget);
-            out.force(true);
+        Attempt attempt = new Attempt(fileIdentity, base, journal, accountFolder);
+        try {
+            Path slot = attempt.directory(accountFolder.resolve(id));
+            Path data = attempt.directory(slot.resolve("data"));
+            Path local = data.resolve(name);
+            long size;
+            try (InputStream in = source.open(); FileChannel out = attempt.file(local)) {
+                if (in == null) throw new IOException("Missing upload data");
+                size = copy(in, out, expected, budget);
+                out.force(true);
+            }
+            sync.force(data);
+            sync.force(slot);
+            sync.force(accountFolder);
+            sync.force(journal);
+            sync.force(base);
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(buf)) {
+                out.writeInt(MAGIC);
+                out.writeUTF(account);
+                out.writeUTF(id);
+                out.writeUTF(family);
+                out.writeUTF(directory);
+                out.writeUTF(name);
+                out.writeLong(size);
+            }
+            byte[] payload = buf.toByteArray();
+            buf.write(digest(payload));
+            Path pending = slot.resolve("intent-pending");
+            try (FileChannel file = attempt.file(pending)) {
+                write(file, ByteBuffer.wrap(buf.toByteArray()));
+                file.force(true);
+            }
+            // An interrupted/failed rename is not proof that publication did not happen.
+            attempt.mayBePublished = true;
+            Files.move(pending, slot.resolve(RECORD), ATOMIC_MOVE);
+            sync.force(slot);
+            return row(id, local, name, size, family, directory, "ready", null);
+        } catch (IOException | RuntimeException e) {
+            attempt.removeUnpublished();
+            throw e;
         }
-        sync.force(data);
-        sync.force(slot);
-        sync.force(accountFolder);
-        sync.force(journal);
-        sync.force(base);
-        ByteArrayOutputStream buf = new ByteArrayOutputStream();
-        try (DataOutputStream out = new DataOutputStream(buf)) {
-            out.writeInt(MAGIC);
-            out.writeUTF(account);
-            out.writeUTF(id);
-            out.writeUTF(family);
-            out.writeUTF(directory);
-            out.writeUTF(name);
-            out.writeLong(size);
+    }
+
+    private static final class Attempt {
+        private final class Owned {
+            final Path path;
+            final Object key;
+            final boolean directory;
+
+            Owned(Path path, boolean directory) throws IOException {
+                this.path = path;
+                this.directory = directory;
+                BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS);
+                if (directory ? !attrs.isDirectory() : !attrs.isRegularFile())
+                    throw new IOException("Invalid private upload path");
+                key = fileIdentity.apply(attrs);
+            }
+
+            boolean stillOwned() throws IOException {
+                BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS);
+                return key != null && key.equals(fileIdentity.apply(attrs))
+                    && (directory ? attrs.isDirectory() : attrs.isRegularFile());
+            }
         }
-        byte[] payload = buf.toByteArray();
-        buf.write(digest(payload));
-        Path pending = slot.resolve("intent-pending");
-        writeNew(pending, buf.toByteArray());
-        Files.move(pending, slot.resolve(RECORD), ATOMIC_MOVE);
-        sync.force(slot);
-        return row(id, local, name, size, family, directory, "ready", null);
+
+        private final List<Owned> parents = new ArrayList<>(), created = new ArrayList<>();
+        private boolean mayBePublished;
+
+        private final Function<BasicFileAttributes, Object> fileIdentity;
+
+        Attempt(Function<BasicFileAttributes, Object> fileIdentity, Path... ancestors) throws IOException {
+            this.fileIdentity = fileIdentity;
+            for (Path path : ancestors) parents.add(new Owned(path, true));
+        }
+
+        Path directory(Path path) throws IOException {
+            Files.createDirectory(path);
+            created.add(new Owned(path, true));
+            return path;
+        }
+
+        FileChannel file(Path path) throws IOException {
+            FileChannel file = FileChannel.open(path, CREATE_NEW, WRITE);
+            try {
+                created.add(new Owned(path, false));
+                return file;
+            } catch (IOException | RuntimeException e) {
+                try { file.close(); }
+                catch (IOException close) { e.addSuppressed(close); }
+                throw e;
+            }
+        }
+
+        void removeUnpublished() {
+            if (mayBePublished || created.isEmpty()) return;
+            try {
+                for (Owned parent : parents) if (!parent.stillOwned()) return;
+                Path slot = created.get(0).path;
+                if (!created.get(0).stillOwned() ||
+                    !Files.notExists(slot.resolve(RECORD), NOFOLLOW_LINKS) ||
+                    !Files.notExists(slot.resolve(STARTED), NOFOLLOW_LINKS) ||
+                    !Files.notExists(slot.resolve(QUEUED), NOFOLLOW_LINKS)) return;
+                for (Owned file : created) if (!file.stillOwned()) return;
+                // No scans or recursion: unlink only exact files owned by this attempt.
+                // Nonempty directories are never forcibly removed.
+                for (int i = created.size() - 1; i >= 0; i--) {
+                    Owned file = created.get(i);
+                    for (Owned parent : parents) if (!parent.stillOwned()) return;
+                    for (int j = 0; j <= i; j++) if (!created.get(j).stillOwned()) return;
+                    Files.delete(file.path);
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Unable to prove ownership or remove an entry. Keep the original failure.
+            }
+        }
     }
 
     List<Map<String, Object>> list(String account) throws IOException {

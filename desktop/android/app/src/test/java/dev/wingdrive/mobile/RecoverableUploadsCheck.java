@@ -95,12 +95,48 @@ public final class RecoverableUploadsCheck {
         check(Files.isRegularFile(Path.of((String)target.get("local"))));
 
         Path truncated = root(parent, "truncated");
-        var bigger = new RecoverableUploads(truncated, sync, BYTES.length + 1);
+        var bigger = cleanupFixture(truncated, sync, BYTES.length + 1);
         rejected(() -> stage(bigger, BYTES.length + 1));
         check(bigger.list(A).isEmpty());
-        var interrupted = new RecoverableUploads(truncated, p -> { throw new IOException("synthetic"); }, BYTES.length);
+        var interrupted = cleanupFixture(truncated, p -> { throw new IOException("synthetic"); }, BYTES.length);
         rejected(() -> stage(interrupted, BYTES.length));
         check(bigger.list(A).isEmpty());
+
+        check(slotCount(truncated) == 0);
+        rejected(() -> bigger.stage(A, "", ".", "not-open", -1, () -> { throw new IOException("open"); }));
+        check(slotCount(truncated) == 0);
+        rejected(() -> bigger.stage(A, "", ".", "not-closed", -1, () -> new ByteArrayInputStream(BYTES) {
+            @Override public void close() throws IOException { throw new IOException("close"); }
+        }));
+        check(slotCount(truncated) == 0);
+        // Failed first copy must not touch an older ready attempt or its bytes.
+        var survivor = stage(bigger, BYTES.length);
+        rejected(() -> stage(interrupted, BYTES.length));
+        check(slotCount(truncated) == 1 && bigger.list(A).equals(List.of(survivor)));
+        Path afterPublish = root(parent, "publication-fault");
+        AtomicInteger publicationFences = new AtomicInteger();
+        var lastFence = new RecoverableUploads(afterPublish, path -> {
+            if (publicationFences.incrementAndGet() == 6) throw new IOException("post-rename");
+        }, BYTES.length);
+        rejected(() -> stage(lastFence, BYTES.length));
+        check(slotCount(afterPublish) == 1);
+        var recovered = new RecoverableUploads(afterPublish, sync, BYTES.length).list(A);
+        check(recovered.size() == 1 && "ready".equals(recovered.get(0).get("state")));
+        check(java.util.Arrays.equals(BYTES, Files.readAllBytes(Path.of((String)recovered.get(0).get("local")))));
+
+        Path blocked = root(parent, "unexpected-marker");
+        var blockedCleanup = cleanupFixture(blocked, path -> {
+            if (path.getFileName().toString().equals("data")) {
+                Files.createFile(path.getParent().resolve("started"));
+                throw new IOException("unexpected marker");
+            }
+        }, BYTES.length);
+        rejected(() -> stage(blockedCleanup, BYTES.length));
+        check(slotCount(blocked) == 1);
+        try (var slots = Files.list(blocked.resolve("recoverable-uploads-v1").resolve(A))) {
+            Path preserved = slots.findFirst().orElseThrow().resolve("data").resolve("文件.txt");
+            check(java.util.Arrays.equals(BYTES, Files.readAllBytes(preserved)));
+        }
 
         Path race = root(parent, "race");
         var left = new RecoverableUploads(race, sync, BYTES.length);
@@ -136,6 +172,19 @@ public final class RecoverableUploadsCheck {
         check(links.list(A).isEmpty());
         rejected(() -> links.begin(A, (String)entry.get("id")));
         System.out.println("RecoverableUploadsCheck passed (including links)");
+    }
+
+    private static RecoverableUploads cleanupFixture(Path root, RecoverableUploads.DirectorySync sync, long bytes)
+        throws IOException {
+        // The Windows JDK may expose no fileKey through NOFOLLOW attributes. Only this
+        // synthetic stable-files fixture supplies fallback identity, never production.
+        return new RecoverableUploads(root, sync, bytes, a -> a.fileKey() != null ? a.fileKey() : a.creationTime());
+    }
+
+    private static long slotCount(Path root) throws IOException {
+        try (var entries = Files.list(root.resolve("recoverable-uploads-v1").resolve(A))) {
+            return entries.count();
+        }
     }
 
     private static void claim(RecoverableUploads uploads, String id, CountDownLatch go, AtomicInteger count) {
