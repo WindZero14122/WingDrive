@@ -4,10 +4,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.UUID;
 
@@ -62,6 +64,27 @@ final class OwnedTransferFiles {
         if (!checked(root).isDirectory() || !checked(canonicalDirectory).isDirectory()
             || !checked(canonicalFile).isRegularFile()) throw new IOException();
         return canonicalFile;
+    }
+
+    File existingWithSize(String path, long expected) throws IOException {
+        File file = existing(path);
+        if (expected < 0 || checked(file).size() != expected) throw new IOException();
+        return file;
+    }
+
+    void copyTo(String path, long expected, Destination destination) throws IOException {
+        File file = existingWithSize(path, expected);
+        try (var channel = Files.newByteChannel(file.toPath(), StandardOpenOption.READ, NOFOLLOW)) {
+            if (channel.size() != expected) throw new IOException();
+            // Never create/overwrite a destination when the source fails validation.
+            try (OutputStream out = destination.open()) {
+                copy(Channels.newInputStream(channel), out, expected);
+            }
+        }
+    }
+
+    interface Destination {
+        OutputStream open() throws IOException;
     }
 
     static void copy(InputStream in, OutputStream out, long expected) throws IOException {

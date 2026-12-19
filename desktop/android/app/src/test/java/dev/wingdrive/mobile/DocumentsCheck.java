@@ -39,6 +39,18 @@ public final class DocumentsCheck {
         bad(() -> files.existing(first.toString()));
         Files.write(first, new byte[]{42});
         check(first.equals(files.existing(first.toString()).toPath()));
+        bad(() -> files.existingWithSize(first.toString(), 2));
+        bad(() -> files.existingWithSize(first.toString(), -1));
+        check(first.equals(files.existingWithSize(first.toString(), 1).toPath()));
+        bad(() -> files.copyTo(first.toString(), 2, () -> {
+            throw new AssertionError("Wrong source size opened the destination");
+        }));
+        var exported = new ByteArrayOutputStream();
+        files.copyTo(first.toString(), 1, () -> exported);
+        check(Arrays.equals(new byte[]{42}, exported.toByteArray()));
+        bad(() -> files.copyTo(first.toString(), 1, () -> new ByteArrayOutputStream() {
+            @Override public void close() throws IOException { throw new IOException(); }
+        }));
         Path aliasFile = alias.resolve(trusted.relativize(first));
         check(first.equals(files.existing(aliasFile.toString()).toPath()));
         bad(() -> files.existing(first.getParent().resolve("..").resolve(first.getParent().getFileName())

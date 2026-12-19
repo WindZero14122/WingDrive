@@ -7,10 +7,7 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -22,6 +19,7 @@ final class Documents implements MethodChannel.MethodCallHandler {
     private final Executor io;
     private final DocumentSaveState<MethodChannel.Result> state = new DocumentSaveState<>();
     private File source;
+    private long sourceSize;
 
     Documents(Activity activity, Executor io) {
         this.activity = activity;
@@ -39,12 +37,17 @@ final class Documents implements MethodChannel.MethodCallHandler {
         if (state.busy()) { result.error("busy", "Another document save is already in progress.", null); return; }
         int code = 0;
         try {
-            if (!(call.arguments instanceof String argument)) throw new IOException();
             if (reserve) {
+                if (!(call.arguments instanceof String argument)) throw new IOException();
                 result.success(files().reserve(argument));
                 return;
             }
-            source = files().existing(argument);
+            if (!(call.arguments instanceof Map<?, ?> args) || !(args.get("path") instanceof String path))
+                throw new IOException();
+            Object size = args.get("expectedSize");
+            if (!(size instanceof Integer) && !(size instanceof Long)) throw new IOException();
+            sourceSize = ((Number)size).longValue();
+            source = files().existingWithSize(path, sourceSize);
             code = NEXT_REQUEST.getAndUpdate(value -> value <= LAST_REQUEST ? value + 1 : value);
             if (code > LAST_REQUEST) throw new IOException();
             state.begin(code, result);
@@ -73,16 +76,13 @@ final class Documents implements MethodChannel.MethodCallHandler {
         }
 
         File pendingSource = source;
+        long pendingSize = sourceSize;
         try {
             io.execute(() -> {
                 if (state.closed()) return;
                 try {
-                    File file = files().existing(pendingSource.getPath());
-                    long expected = Files.size(file.toPath());
-                    try (InputStream in = Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS);
-                         OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
-                        OwnedTransferFiles.copy(in, out, expected);
-                    }
+                    files().copyTo(pendingSource.getPath(), pendingSize,
+                        () -> activity.getContentResolver().openOutputStream(uri, "wt"));
                     activity.runOnUiThread(() -> finish(code, true, false));
                 } catch (Exception e) {
                     activity.runOnUiThread(() -> finish(code, null, true));
