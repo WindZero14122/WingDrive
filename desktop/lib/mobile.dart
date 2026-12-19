@@ -398,13 +398,19 @@ class _BrowserState extends State<_Browser> {
             PopupMenuButton(
               enabled: !busy,
               onSelected: (value) {
-                if (value == 'space') {
+                if (value == 'createFolder') {
+                  changeSpaceEntry();
+                } else if (value == 'space') {
                   showSpaceDetails();
                 } else if (value == 'logout') {
                   logout();
                 }
               },
               itemBuilder: (_) => [
+                const PopupMenuItem(
+                  value: 'createFolder',
+                  child: Text('新建文件夹'),
+                ),
                 const PopupMenuItem(value: 'space', child: Text('空间详情')),
                 const PopupMenuItem(value: 'logout', child: Text('退出登录')),
               ],
@@ -496,6 +502,9 @@ class _BrowserState extends State<_Browser> {
                                       icon: const Icon(Icons.download_outlined),
                                     ),
                               onOpen: () => open(row),
+                              onRename: busy
+                                  ? null
+                                  : () => changeSpaceEntry(row),
                             );
                           },
                         ),

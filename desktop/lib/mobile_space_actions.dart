@@ -96,4 +96,158 @@ extension _BrowserSpaceActions on _BrowserState {
       );
     });
   }
+
+  Future<void> changeSpaceEntry([Map? selected]) async {
+    final action = currentSpaceAction();
+    if (action == null || (selected != null && !entries.contains(selected)))
+      return;
+    final source = selected?['Name'], id = selected?['ID'];
+    final rename = selected != null;
+    if (rename &&
+        (source is! String ||
+            !_safeDownloadLeaf(source) ||
+            id is! String ||
+            id.isEmpty)) {
+      await run(() async => throw '无法确认文件身份，未重命名。');
+      return;
+    }
+    final place =
+        '${spaces[action.family] ?? (action.family.isEmpty ? '个人云' : '家庭云')} · /${action.directory == '.' ? '' : action.directory}';
+    bool succeeded = false;
+    await run(() async {
+      final owner = await action.account();
+      if (!mounted || !action.isCurrent()) return;
+      final next = await _spaceNameDialog(
+        context,
+        rename ? source as String : '',
+        place,
+        rename,
+      );
+      if (next == null || !action.isCurrent() || (rename && next == source))
+        return;
+      await action.check(owner);
+      // Never turn an unavailable family into personal space. This read is
+      // repeated after confirmation and before the one mutating RPC.
+      if (action.family.isNotEmpty) {
+        final response = await action.client
+            .call('families')
+            .timeout(_downloadDeadline);
+        if (response is! List ||
+            response
+                    .whereType<Map>()
+                    .where(
+                      (r) =>
+                          (r['familyId'] is int || r['familyId'] is String) &&
+                          r['familyId'].toString() == action.family,
+                    )
+                    .length !=
+                1) {
+          throw '无法确认所选家庭云，未执行操作。';
+        }
+        await action.check(owner);
+      }
+      try {
+        if (rename) {
+          await action.client
+              .call(
+                'rename',
+                family: action.family,
+                path: action.directory,
+                options: {
+                  'selected': [
+                    {'Name': source, 'ID': id},
+                  ],
+                  'target': next,
+                },
+              )
+              .timeout(_downloadDeadline);
+        } else {
+          await action.client
+              .call(
+                'mkdir',
+                family: action.family,
+                path: action.directory == '.'
+                    ? next
+                    : '${action.directory}/$next',
+              )
+              .timeout(_downloadDeadline);
+        }
+      } on TimeoutException {
+        throw '未收到操作确认。请刷新当前目录核对，不要直接重试。';
+      }
+      succeeded = true;
+    });
+    if (succeeded && action.isCurrent()) {
+      await load(action.family, action.directory);
+    }
+  }
+}
+
+bool _validSpaceName(String input) =>
+    _safeDownloadLeaf(input) &&
+    input.length <= 128 &&
+    !input.contains(RegExp(r'[<>:"|?*]'));
+
+Future<String?> _spaceNameDialog(
+  BuildContext context,
+  String initial,
+  String place,
+  bool rename,
+) {
+  var value = initial;
+  var submitted = false;
+  return showDialog<String>(
+    context: context,
+    builder: (context) => StatefulBuilder(
+      builder: (context, update) {
+        void confirm() {
+          if (submitted ||
+              !_validSpaceName(value) ||
+              (rename && initial == value))
+            return;
+          submitted = true;
+          Navigator.pop(context, value);
+        }
+
+        return AlertDialog(
+          title: Text(rename ? '重命名' : '新建文件夹'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(place),
+              if (rename)
+                Text(
+                  '原名称：$initial',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              TextFormField(
+                initialValue: initial,
+                autofocus: true,
+                maxLength: 128,
+                decoration: InputDecoration(
+                  labelText: rename ? '新名称' : '文件夹名称',
+                ),
+                onChanged: (input) => update(() => value = input.trim()),
+                onFieldSubmitted: (_) => confirm(),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: _validSpaceName(value) && (!rename || initial != value)
+                  ? confirm
+                  : null,
+              child: Text(rename ? '确认重命名' : '创建'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
 }
