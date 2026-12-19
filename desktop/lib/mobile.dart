@@ -11,6 +11,7 @@ import 'wingdrive_ui.dart';
 part 'mobile_downloads.dart';
 part 'mobile_uploads.dart';
 part 'mobile_space_actions.dart';
+part 'mobile_file_transfer.dart';
 
 void main() => runApp(const MobileDrive());
 
@@ -505,7 +506,7 @@ class _BrowserState extends State<_Browser> {
                               onOpen: () => open(row),
                               onRename: busy
                                   ? null
-                                  : () => changeSpaceEntry(row),
+                                  : () => showEntryActions(row),
                             );
                           },
                         ),

@@ -19,29 +19,30 @@ import (
 )
 
 type request struct {
-	Account, Key                    string
-	StagedIdentity, ContentSha256   string
-	Size                            int64
-	ProofID                         string
-	SourceOnly                      bool
-	PreviewIdentity                 string
-	Offset, Count                   int
-	ItemID, Action, StateFilter     string
-	Delta                           bool
-	Cursor                          string
-	TwoWay                          bool
-	scan                            context.Context
-	Page                            int
-	ConfirmPurge                    bool
-	Link, Password                  string
-	Days                            int
-	Limits                          limits
-	Tasks                           []transferSpec
-	ID                              string
-	Op, Family, Path, Local, Target string
-	TargetFamily                    *string
-	Selected                        []drive.Selection
-	Pins                            []location
+	Account, Key                      string
+	StagedIdentity, ContentSha256     string
+	Size                              int64
+	ProofID                           string
+	SourceOnly                        bool
+	PreviewIdentity                   string
+	Offset, Count                     int
+	ItemID, Action, StateFilter       string
+	Delta                             bool
+	Cursor                            string
+	TwoWay                            bool
+	scan                              context.Context
+	Page                              int
+	ConfirmPurge                      bool
+	Link, Password                    string
+	Days                              int
+	Limits                            limits
+	Tasks                             []transferSpec
+	ID                                string
+	Op, Family, Path, Local, Target   string
+	TargetFamily                      *string
+	ExpectedAccount, ExpectedTargetID string
+	Selected                          []drive.Selection
+	Pins                              []location
 }
 type item struct {
 	ID       string
@@ -443,6 +444,10 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 			return nil, s.client.SaveShare(ctx, *preview, r.Path)
 		}
 	}
+	if (r.Op == "directoryIdentity" || r.Op == "copyChecked" || r.Op == "moveChecked") &&
+		(r.ExpectedAccount == "" || r.ExpectedAccount != s.store.queueID) {
+		return nil, drive.ErrChanged
+	}
 	d := s.client.Personal()
 	if r.Family != "" {
 		var err error
@@ -452,6 +457,39 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		}
 	}
 	switch r.Op {
+	case "directoryIdentity", "copyChecked", "moveChecked":
+		if r.Op == "directoryIdentity" {
+			dir, err := d.StatContext(ctx, r.Path)
+			if err != nil {
+				return nil, err
+			}
+			if !dir.IsDir() || dir.ID() == "" {
+				return nil, fs.ErrInvalid
+			}
+			return struct{ Family, Path, ID string }{r.Family, r.Path, dir.ID()}, nil
+		}
+		if r.TargetFamily == nil || r.ExpectedTargetID == "" || len(r.Selected) != 1 {
+			return nil, fs.ErrInvalid
+		}
+		op := "copy"
+		if r.Op == "moveChecked" {
+			op = "move"
+		}
+		target := d
+		if *r.TargetFamily != r.Family {
+			if op == "move" || (r.Family != "" && *r.TargetFamily != "") {
+				return nil, fs.ErrInvalid
+			}
+			target = s.client.Personal()
+			if *r.TargetFamily != "" {
+				var err error
+				target, err = s.client.Family(ctx, *r.TargetFamily)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		return nil, d.ApplyCheckedTransfer(ctx, op, r.Path, r.Selected[0], target, r.Target, r.ExpectedTargetID)
 	case "space":
 		space, err := d.Space(ctx)
 		if r.Family != "" || !safeNickname(space.Nickname) {

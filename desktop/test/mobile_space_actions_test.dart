@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wingdrive/mobile.dart';
+
 import 'mobile_test.dart' show FakeMobile;
 
 class QuotaCore extends FakeMobile {
@@ -124,6 +125,7 @@ void main() {
       for (var i = 0; i < 6; i++) {
         await t.pump(const Duration(milliseconds: 75));
       }
+      await tap(t, find.text('重命名'));
       expect(find.text('重命名'), findsOneWidget);
       await t.enterText(find.byType(TextFormField), 'updated.txt');
       await t.pump();
