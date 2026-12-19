@@ -427,7 +427,7 @@ func (q *transferQueue) command(r request) error {
 			if t.State != "failed" && t.State != "paused" {
 				return fs.ErrInvalid
 			}
-			if r.Op == "restart" {
+			if r.Op == "restart" && !t.ReceiptPending {
 				if !t.Upload {
 					if err := removePart(t); err != nil {
 						return err
@@ -544,6 +544,11 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	if t.Family != "" {
 		d, err = c.Family(ctx, t.Family)
 	}
+	q.workDrive(ctx, d, t, err)
+}
+
+// Takes the selected account drive; tests use a read-only synthetic receipt backend.
+func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer, err error) {
 	if err == nil && t.BackupID != "" {
 		if identity, e := backupIdentity(t.BackupFolder); e != nil || identity != t.BackupIdentity {
 			err = errBackupRoot
@@ -595,6 +600,10 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	switch {
 	case err == nil:
 		t.State = "done"
+		if t.Upload && t.TwoWay && t.ReceiptPending {
+			// Recovery proved the same digest as the normal upload path.
+			t.SyncDigest = strings.ToLower(t.Checkpoint.MD5)
+		}
 		q.markBackup(t)
 		t.Done = t.Size
 		t.Checkpoint = app.UploadCheckpoint{}
@@ -612,6 +621,11 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		if t.Upload && t.BulkID == "" && errors.Is(err, drive.ErrUploadUnconfirmed) {
 			t.ReceiptPending = true
 		}
+		if t.Upload && t.BulkID == "" && t.ReceiptPending {
+			// Once the send boundary is reached, a generic provider or transport
+			// error does not prove that the commit did not happen.
+			err = drive.ErrUploadUnconfirmed
+		}
 		t.Error = jobFailureMessage(t, err)
 	}
 	saved := q.save() == nil
@@ -627,6 +641,7 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 }
 func matchesUploadReceipt(t *transfer, entry drive.Entry) bool {
 	return entry != nil && !entry.IsDir() && entry.Size() == t.Size &&
+		strings.EqualFold(entry.Name(), t.targetName()) &&
 		validToken(t.Checkpoint.MD5) && strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry))
 }
 
@@ -679,6 +694,25 @@ func transferMessage(err error) string {
 		return "传输失败，请检查网络或重试"
 	}
 }
+
+// A persisted ordinary commit intent is read-only until positively reconciled.
+// Keep the digest immutable even if the uploader accidentally calls this twice.
+func (q *transferQueue) recordUploadCommit(t *transfer, digest string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !t.Upload || t.Dir || t.BulkID != "" || t.ReceiptPending || !validToken(digest) {
+		return errQueue
+	}
+	oldCheckpoint, wasDirty := t.Checkpoint, q.dirty
+	t.ReceiptPending = true
+	t.Checkpoint.MD5 = digest // Fast/instant uploads need not checkpoint their parts.
+	if err := q.save(); err != nil {
+		t.ReceiptPending, t.Checkpoint, q.dirty = false, oldCheckpoint, wasDirty
+		return err
+	}
+	return nil
+}
+
 func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) error {
 	info, err := os.Lstat(t.Local)
 	if err != nil {
@@ -728,6 +762,10 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 			}
 			return nil
 		})
+	} else {
+		ctx = app.OnUploadCommitIntent(ctx, func(digest string) error {
+			return q.recordUploadCommit(t, digest)
+		})
 	}
 	ctx = app.TrackUpload(ctx, t.Checkpoint, func(cp app.UploadCheckpoint) error {
 		q.mu.Lock()
@@ -770,6 +808,9 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	}
 	if err != nil {
 		return err
+	}
+	if t.BulkID == "" && t.ReceiptPending && !matchesUploadReceipt(t, entry) {
+		return drive.ErrUploadUnconfirmed
 	}
 	if entry.Size() != t.Size || t.Checkpoint.MD5 != "" && contentMD5(entry) != "" && !strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry)) {
 		return errIntegrity
