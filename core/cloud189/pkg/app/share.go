@@ -50,6 +50,7 @@ type portal struct{ client *http.Client }
 
 var ErrPortal = errors.New("web authorization required")
 var ErrMismatch = errors.New("web account mismatch")
+var ErrPortalIdentityUnavailable = errors.New("web account identity unavailable")
 
 func (c *Client) HasPortal() bool { return c.web.client != nil }
 
@@ -85,15 +86,29 @@ func (c *Client) AuthorizePortal(ctx context.Context, show func(string)) error {
 	if resp.StatusCode >= 400 {
 		return ErrPortal
 	}
+	return c.confirmPortalAccount(ctx, p)
+}
+
+func (c *Client) confirmPortalAccount(ctx context.Context, p portal) error {
 	var user struct{ LoginName string }
 	if p.get(ctx, "user/getUserInfoForPortal", nil, &user) != nil {
 		return ErrPortal
 	}
-	if user.LoginName == "" || strings.Contains(user.LoginName, "*") || user.LoginName != c.conf.Session.LoginName {
+	if c.conf.Session == nil || !verifiablePortalLoginName(user.LoginName) ||
+		!verifiablePortalLoginName(c.conf.Session.LoginName) {
+		return ErrPortalIdentityUnavailable
+	}
+	if user.LoginName != c.conf.Session.LoginName {
 		return ErrMismatch
 	}
 	c.web = p
 	return nil
+}
+
+// Never infer identity from redaction, formatting changes or a partial login name.
+func verifiablePortalLoginName(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name &&
+		!strings.ContainsAny(name, "*＊•●…�")
 }
 
 func (p portal) get(ctx context.Context, action string, q url.Values, out any) error {
