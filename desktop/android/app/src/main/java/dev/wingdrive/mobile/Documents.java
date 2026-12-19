@@ -18,12 +18,20 @@ final class Documents implements MethodChannel.MethodCallHandler {
     private final Activity activity;
     private final Executor io;
     private final DocumentSaveState<MethodChannel.Result> state = new DocumentSaveState<>();
+    private final UploadDocuments uploads;
     private File source;
     private long sourceSize;
 
     Documents(Activity activity, Executor io) {
         this.activity = activity;
         this.io = io;
+        this.uploads = new UploadDocuments(activity, io);
+    }
+
+    static int nextRequest() throws IOException {
+        int code = NEXT_REQUEST.getAndUpdate(value -> value <= LAST_REQUEST ? value + 1 : value);
+        if (code > LAST_REQUEST) throw new IOException();
+        return code;
     }
 
     private OwnedTransferFiles files() throws IOException {
@@ -31,10 +39,14 @@ final class Documents implements MethodChannel.MethodCallHandler {
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if (UploadDocuments.handles(call.method)) {
+            uploads.call(call, result, state.busy());
+            return;
+        }
         boolean reserve = call.method.equals("reserve");
         if (!reserve && !call.method.equals("save")) { result.notImplemented(); return; }
         if (state.closed()) { result.error("closed", "The document picker is no longer available.", null); return; }
-        if (state.busy()) { result.error("busy", "Another document save is already in progress.", null); return; }
+        if (state.busy() || (!reserve && uploads.busy())) { result.error("busy", "Another document save is already in progress.", null); return; }
         int code = 0;
         try {
             if (reserve) {
@@ -63,6 +75,7 @@ final class Documents implements MethodChannel.MethodCallHandler {
     }
 
     boolean complete(int code, int status, Intent data) {
+        if (uploads.complete(code, status, data)) return true;
         if (code < FIRST_REQUEST || code >= NEXT_REQUEST.get()) return false;
         if (state.acceptPicker(code) == null) return true;
         if (status == Activity.RESULT_CANCELED) {
@@ -103,6 +116,7 @@ final class Documents implements MethodChannel.MethodCallHandler {
     }
 
     void close() {
+        uploads.close();
         MethodChannel.Result result = state.close();
         source = null;
         if (result != null) result.error("closed", "Save interrupted. The private download was kept.", null);

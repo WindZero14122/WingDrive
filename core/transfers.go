@@ -49,8 +49,9 @@ type transfer struct {
 	BackupFolder, BackupIdentity string           `json:",omitempty"`
 	BackupID                     string           `json:",omitempty"`
 	observed, replace            fs.FileInfo
-	ReceiptPending               bool `json:",omitempty"`
-	KeepBoth                     bool `json:",omitempty"`
+	ReceiptParent                string `json:",omitempty"`
+	ReceiptPending               bool   `json:",omitempty"`
+	KeepBoth                     bool   `json:",omitempty"`
 	sent                         int64
 	transferView
 	Checkpoint app.UploadCheckpoint
@@ -427,7 +428,7 @@ func (q *transferQueue) command(r request) error {
 			if t.State != "failed" && t.State != "paused" {
 				return fs.ErrInvalid
 			}
-			if r.Op == "restart" {
+			if r.Op == "restart" && !t.ReceiptPending {
 				if !t.Upload {
 					if err := removePart(t); err != nil {
 						return err
@@ -544,6 +545,11 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	if t.Family != "" {
 		d, err = c.Family(ctx, t.Family)
 	}
+	q.workDrive(ctx, d, t, err)
+}
+
+// Takes the selected account drive; tests use a read-only synthetic receipt backend.
+func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer, err error) {
 	if err == nil && t.BackupID != "" {
 		if identity, e := backupIdentity(t.BackupFolder); e != nil || identity != t.BackupIdentity {
 			err = errBackupRoot
@@ -561,10 +567,7 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 			}
 		}
 	} else if err == nil && t.ReceiptPending {
-		entry, statErr := d.StatContext(ctx, path.Join(t.Path, t.targetName()))
-		if statErr != nil || !matchesUploadReceipt(t, entry) {
-			err = drive.ErrUploadUnconfirmed
-		}
+		_, err = reconcileOrdinaryUploadReceipt(ctx, d, t)
 	} else {
 		if err == nil && t.BulkID != "" {
 			err = q.bulk.verifySource(t)
@@ -595,10 +598,15 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 	switch {
 	case err == nil:
 		t.State = "done"
+		if t.Upload && t.TwoWay && t.ReceiptPending {
+			// Recovery proved the same digest as the normal upload path.
+			t.SyncDigest = strings.ToLower(t.Checkpoint.MD5)
+		}
 		q.markBackup(t)
 		t.Done = t.Size
 		t.Checkpoint = app.UploadCheckpoint{}
 		t.ReceiptPending = false
+		t.ReceiptParent = ""
 	case t.State == "pausing":
 		t.State = "paused"
 	case errors.As(err, &conflict):
@@ -611,6 +619,11 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		t.State = "failed"
 		if t.Upload && t.BulkID == "" && errors.Is(err, drive.ErrUploadUnconfirmed) {
 			t.ReceiptPending = true
+		}
+		if t.Upload && t.BulkID == "" && t.ReceiptPending {
+			// Once the send boundary is reached, a generic provider or transport
+			// error does not prove that the commit did not happen.
+			err = drive.ErrUploadUnconfirmed
 		}
 		t.Error = jobFailureMessage(t, err)
 	}
@@ -625,11 +638,6 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 		}
 	}
 }
-func matchesUploadReceipt(t *transfer, entry drive.Entry) bool {
-	return entry != nil && !entry.IsDir() && entry.Size() == t.Size &&
-		validToken(t.Checkpoint.MD5) && strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry))
-}
-
 func localUploadError(err error) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return errLocalUploadMissing
@@ -679,6 +687,25 @@ func transferMessage(err error) string {
 		return "传输失败，请检查网络或重试"
 	}
 }
+
+// A persisted ordinary commit intent is read-only until positively reconciled.
+// Keep the digest immutable even if the uploader accidentally calls this twice.
+func (q *transferQueue) recordUploadCommit(t *transfer, digest, parent string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !t.Upload || t.Dir || t.BulkID != "" || t.ReceiptPending || !validToken(digest) || !validReceiptParent(parent) {
+		return errQueue
+	}
+	oldCheckpoint, oldParent, wasDirty := t.Checkpoint, t.ReceiptParent, q.dirty
+	t.ReceiptPending, t.ReceiptParent = true, parent
+	t.Checkpoint.MD5 = digest // Fast/instant uploads need not checkpoint their parts.
+	if err := q.save(); err != nil {
+		t.ReceiptPending, t.ReceiptParent, t.Checkpoint, q.dirty = false, oldParent, oldCheckpoint, wasDirty
+		return err
+	}
+	return nil
+}
+
 func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) error {
 	info, err := os.Lstat(t.Local)
 	if err != nil {
@@ -699,15 +726,15 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 		t.replace = entry
 	}
 	var parentID string
-	observedInitial := t.BulkID != "" && t.Family != ""
+	guardedTarget := t.BulkID == "" || t.Family != ""
 	check := func() error { return t.checkTarget(d.StatContext(ctx, dest)) }
-	if observedInitial {
+	if guardedTarget {
 		check = func() error {
 			defer drive.TimeUploadStage(ctx, drive.UploadChecks)()
 			return t.checkFamilyUploadTarget(ctx, d, dest, &parentID)
 		}
 	}
-	if !observedInitial {
+	if !guardedTarget {
 		if err := check(); err != nil {
 			return err
 		}
@@ -728,6 +755,10 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 			}
 			return nil
 		})
+	} else {
+		ctx = app.OnUploadCommitIntent(ctx, func(digest string) error {
+			return q.recordUploadCommit(t, digest, parentID)
+		})
 	}
 	ctx = app.TrackUpload(ctx, t.Checkpoint, func(cp app.UploadCheckpoint) error {
 		q.mu.Lock()
@@ -742,34 +773,34 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer) er
 	})
 	options := drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil, ParentID: parentID}
 	var entry drive.Entry
-	if t.BulkID != "" {
-		file, openErr := os.Open(t.Local)
-		if openErr != nil {
-			return localUploadError(openErr)
-		}
-		defer file.Close()
-		opened, statErr := file.Stat()
-		if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
-			opened.Size() != t.Size || opened.ModTime().UnixNano() != t.Modified {
-			return app.ErrSourceChanged
-		}
-		if observedInitial {
-			entry, err = d.PutObserved(ctx, dest, file, opened.Size(), options,
-				func(parent, leaf drive.Entry, statErr error) error {
-					return t.checkFamilyUploadObservation(parent, leaf, statErr, &parentID)
-				})
-		} else {
-			entry, err = d.Put(ctx, dest, file, opened.Size(), options)
-		}
+	file, openErr := os.Open(t.Local)
+	if openErr != nil {
+		return localUploadError(openErr)
+	}
+	defer file.Close()
+	opened, statErr := file.Stat()
+	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
+		opened.Size() != t.Size || opened.ModTime().UnixNano() != t.Modified {
+		return app.ErrSourceChanged
+	}
+	if guardedTarget {
+		entry, err = d.PutObserved(ctx, dest, file, opened.Size(), options,
+			func(parent, leaf drive.Entry, statErr error) error {
+				return t.checkFamilyUploadObservation(parent, leaf, statErr, &parentID)
+			})
 	} else {
-		entry, err = d.PutFile(ctx, dest, t.Local, options)
-		var localErr *os.PathError
-		if errors.As(err, &localErr) && localErr.Path == t.Local {
-			err = localUploadError(err)
-		}
+		entry, err = d.Put(ctx, dest, file, opened.Size(), options)
 	}
 	if err != nil {
 		return err
+	}
+	if t.BulkID == "" {
+		// The result of Put is looked up by name. Prove the pinned parent
+		// and current receipt together, including for family-root aliases.
+		entry, err = reconcileOrdinaryUploadReceipt(ctx, d, t)
+		if err != nil {
+			return err
+		}
 	}
 	if entry.Size() != t.Size || t.Checkpoint.MD5 != "" && contentMD5(entry) != "" && !strings.EqualFold(t.Checkpoint.MD5, contentMD5(entry)) {
 		return errIntegrity

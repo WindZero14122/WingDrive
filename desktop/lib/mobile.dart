@@ -6,8 +6,11 @@ import 'package:flutter/services.dart';
 
 import 'core.dart';
 import 'job_status.dart';
+import 'mobile_transfer_speed.dart';
 import 'wingdrive_ui.dart';
 part 'mobile_downloads.dart';
+part 'mobile_uploads.dart';
+part 'mobile_space_actions.dart';
 
 void main() => runApp(const MobileDrive());
 
@@ -174,28 +177,65 @@ class _BrowserState extends State<_Browser> {
   }
 
   Future<void> logout() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('退出当前账号？'),
-        content: const Text('将清除这台设备上的登录状态、收藏和传输记录。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('退出登录'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
+    final client = core;
+    if (busy || !signed || client == null) return;
+    final session = uploadSession(client);
+    var loggedOut = false;
     await run(() async {
-      await core!.call('logout');
+      String? owner;
+      var warning = '';
+      try {
+        owner = await session.account();
+        final staged = await session.rows(owner);
+        if (staged.any((row) => row.ready || row.uncertain)) {
+          warning = '\n\n待恢复的暂存文件会保留在此设备上，退出后可能无法再访问。';
+        }
+      } catch (_) {
+        warning = '\n\n暂时无法核对是否还有待恢复上传。';
+      }
+      if (!mounted || !session.isCurrent()) return;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('退出当前账号？'),
+          content: Text('将清除这台设备上的登录状态、收藏和传输记录。$warning'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('退出登录'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !session.isCurrent()) return;
+      final expected = owner;
+      if (expected != null) {
+        Object? current;
+        try {
+          current = await client.call('accounts').timeout(_downloadDeadline);
+        } catch (_) {
+          // The explicit confirmation still permits logout if the same
+          // session is current and there is no positive account change.
+        }
+        session.requireCurrent();
+        if (current is List &&
+            current.whereType<Map>().any(
+              (row) =>
+                  row['Current'] == true &&
+                  row['ID'] is String &&
+                  row['ID'] != expected,
+            )) {
+          throw '登录账号已变化，没有退出当前会话。';
+        }
+      }
+      await client.call('logout');
+      loggedOut = true;
     });
-    if (mounted && error == null) await connect();
+    if (loggedOut && session.isCurrent()) await connect();
   }
 
   String get parent =>
@@ -358,8 +398,21 @@ class _BrowserState extends State<_Browser> {
             ),
             PopupMenuButton(
               enabled: !busy,
-              onSelected: (_) => logout(),
+              onSelected: (value) {
+                if (value == 'createFolder') {
+                  changeSpaceEntry();
+                } else if (value == 'space') {
+                  showSpaceDetails();
+                } else if (value == 'logout') {
+                  logout();
+                }
+              },
               itemBuilder: (_) => [
+                const PopupMenuItem(
+                  value: 'createFolder',
+                  child: Text('新建文件夹'),
+                ),
+                const PopupMenuItem(value: 'space', child: Text('空间详情')),
                 const PopupMenuItem(value: 'logout', child: Text('退出登录')),
               ],
             ),
@@ -385,6 +438,11 @@ class _BrowserState extends State<_Browser> {
                         action: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            IconButton(
+                              tooltip: '上传文件',
+                              onPressed: busy ? null : pickUpload,
+                              icon: const Icon(Icons.upload_file_outlined),
+                            ),
                             if (!wide && path != '.')
                               Builder(
                                 builder: (context) => DrawerButton(
@@ -445,6 +503,9 @@ class _BrowserState extends State<_Browser> {
                                       icon: const Icon(Icons.download_outlined),
                                     ),
                               onOpen: () => open(row),
+                              onRename: busy
+                                  ? null
+                                  : () => changeSpaceEntry(row),
                             );
                           },
                         ),

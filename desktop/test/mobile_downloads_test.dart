@@ -15,6 +15,8 @@ class _DownloadFake extends Core {
   bool lose = false;
   bool malformed = false;
   bool unknownJobs = false;
+  bool sendCounters = false;
+  final deltaRequests = <Map<String, dynamic>>[];
   Completer<void>? enqueueGate;
   @override
   Future<void> start() async {}
@@ -42,6 +44,12 @@ class _DownloadFake extends Core {
           },
         ];
       case 'jobs':
+        if (options['Delta'] == true) {
+          deltaRequests.add(options);
+          if (sendCounters) {
+            return {'Full': jobs, 'UploadBytes': 123, 'DownloadBytes': 456};
+          }
+        }
         return unknownJobs ? null : jobs;
       case 'enqueue':
         final task = Map<String, dynamic>.from(
@@ -106,6 +114,24 @@ void main() {
     await t.tap(find.byTooltip('下载到应用'));
     await t.pumpAndSettle();
   }
+
+  testWidgets(
+    'transfer center requests real counters and tolerates legacy jobs',
+    (t) async {
+      client.sendCounters = true;
+      await start(t);
+      await t.tap(find.byTooltip('传输中心'));
+      await t.pumpAndSettle();
+      expect(client.deltaRequests.single, {'Delta': true, 'Cursor': ''});
+      expect(find.text('上传 0.00 MB/s'), findsOneWidget);
+      expect(find.text('下载 0.00 MB/s'), findsOneWidget);
+      client.sendCounters = false;
+      await t.tap(find.byTooltip('刷新下载'));
+      await t.pumpAndSettle();
+      expect(find.text('上传 —'), findsOneWidget);
+      expect(find.text('下载 —'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'reserves and queues exactly one matching file; export cancel, error and success keep copy',
@@ -174,9 +200,8 @@ void main() {
     },
   );
   test('mobile bootstrap owns the mutable copy before the wipe', () {
-    final original = Uint8List.fromList(
-      List.filled(32, 7),
-    ).asUnmodifiableView();
+    final original = Uint8List.fromList(List.filled(32, 7))
+        .asUnmodifiableView();
     final m = <String, dynamic>{'key': original};
     final key = takeMobileBootstrapKey(m);
     expect(m.containsKey('key'), isFalse);
