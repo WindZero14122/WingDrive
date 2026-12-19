@@ -220,6 +220,57 @@ public final class RecoverableUploadsCheck {
         discard.start(); submit.start(); sharedStart.countDown(); discard.join(); submit.join();
         check(victories.get() == 1);
 
+        check(RecoverableUploads.stageIdentity(-1L, 42, 3, 10, 2, 11)
+            .equals("555396479b30c812fdf35d90f8bfd245167159ed838a3f433705a4bbf05326ac"));
+        Path completed = root(parent, "completed");
+        var release = completionFixture(completed, sync);
+        var waiting = stage(release, BYTES.length);
+        String completionId = (String)waiting.get("id");
+        Path completedFile = Path.of((String)waiting.get("local"));
+        String stamp = (String)waiting.get("stagedIdentity"), sha = (String)waiting.get("contentSha256");
+        check(stamp.equals("a".repeat(64)) && sha.matches("[a-f0-9]{64}"));
+        String proofId = "b".repeat(32);
+        rejected(() -> release.releaseCompleted(A, completionId, KEY, proofId, stamp, sha));
+        release.begin(A, completionId);
+        rejected(() -> release.releaseCompleted(A, completionId, KEY, proofId, stamp, sha));
+        release.markQueued(A, completionId, KEY);
+        rejected(() -> release.releaseCompleted(B, completionId, KEY, proofId, stamp, sha));
+        rejected(() -> release.releaseCompleted(A, completionId, B, proofId, stamp, sha));
+        rejected(() -> release.releaseCompleted(A, completionId, KEY, proofId, stamp, "c".repeat(64)));
+        check(Files.exists(completedFile));
+        var badFence = completionFixture(completed, directory -> {
+            if (directory.endsWith("data")) throw new IOException("synthetic post-unlink fence failure");
+        });
+        rejected(() -> badFence.releaseCompleted(A, completionId, KEY, proofId, stamp, sha));
+        check(Files.notExists(completedFile));
+        var released = release.list(A).stream().filter(x -> completionId.equals(x.get("id"))).findFirst().orElseThrow();
+        check("released".equals(released.get("state")) && proofId.equals(released.get("proofId")));
+        rejected(() -> release.releaseCompleted(A, completionId, KEY, "c".repeat(32), stamp, sha));
+        check(release.releaseCompleted(A, completionId, KEY, proofId, stamp, sha));
+        check(release.acknowledgeRelease(A, completionId, KEY, proofId, stamp, sha));
+        check(release.acknowledgeRelease(A, completionId, KEY, proofId, stamp, sha));
+        check(release.list(A).isEmpty());
+
+        var tampered = stage(release, BYTES.length);
+        String tamperedId = (String)tampered.get("id");
+        Path tamperedFile = Path.of((String)tampered.get("local"));
+        release.begin(A, tamperedId);
+        release.markQueued(A, tamperedId, KEY);
+        var mtime = Files.getLastModifiedTime(tamperedFile);
+        Files.write(tamperedFile, new byte[BYTES.length]);
+        Files.setLastModifiedTime(tamperedFile, mtime);
+        rejected(() -> release.releaseCompleted(A, tamperedId, KEY, proofId, stamp, sha));
+        check(Files.exists(tamperedFile));
+        check(Files.notExists(tamperedFile.getParent().getParent().resolve("completed-release")));
+
+        var absent = stage(release, BYTES.length);
+        String absentId = (String)absent.get("id");
+        release.begin(A, absentId);
+        release.markQueued(A, absentId, KEY);
+        Files.delete(Path.of((String)absent.get("local"))); // synthetic unproven absence
+        rejected(() -> release.releaseCompleted(A, absentId, KEY, proofId, stamp, sha));
+        rejected(() -> release.acknowledgeRelease(A, absentId, KEY, proofId, stamp, sha));
+
         Path race = root(parent, "race");
         var left = new RecoverableUploads(race, sync, BYTES.length);
         var right = new RecoverableUploads(race, sync, BYTES.length);
@@ -254,6 +305,13 @@ public final class RecoverableUploadsCheck {
         check(links.list(A).isEmpty());
         rejected(() -> links.begin(A, (String)entry.get("id")));
         System.out.println("RecoverableUploadsCheck passed (including links)");
+    }
+
+    private static RecoverableUploads completionFixture(Path root, RecoverableUploads.DirectorySync sync)
+        throws IOException {
+        return new RecoverableUploads(root, sync, BYTES.length,
+            a -> a.fileKey() != null ? a.fileKey() : a.creationTime(), p -> 1L << 30,
+            (local, attrs) -> "a".repeat(64));
     }
 
     private static RecoverableUploads cleanupFixture(Path root, RecoverableUploads.DirectorySync sync, long bytes)

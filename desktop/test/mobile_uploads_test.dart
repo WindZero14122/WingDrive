@@ -10,12 +10,19 @@ import 'mobile_test.dart' show FakeMobile;
 const _owner = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const _id = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
 const _key = 'cccccccccccccccccccccccccccccccc';
+const _proof = 'dddddddddddddddddddddddddddddddd';
+const _identity =
+    'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+const _sha = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';
 const _local =
     '/data/user/0/dev.wingdrive.mobile/no_backup/recoverable-uploads-v1/$_owner/$_id/data/fixture.txt';
 
 class _UploadCore extends FakeMobile {
   String owner = _owner;
-  int enqueues = 0, logouts = 0;
+  int enqueues = 0, logouts = 0, proofReads = 0, proofAcks = 0;
+  bool positiveProof = false,
+      wrongDigest = false,
+      changeOwnerAfterProof = false;
   List<Map<String, Object?>> families = [];
   bool lost = false;
   List<Map<String, Object?>> jobs = [];
@@ -41,6 +48,30 @@ class _UploadCore extends FakeMobile {
         return families;
       case 'jobs':
         return jobs;
+      case 'androidUploadCompletionProof':
+        proofReads++;
+        expect(options, {
+          'Account': _owner,
+          'Key': _key,
+          'Size': 3,
+          'StagedIdentity': _identity,
+          'ContentSha256': _sha,
+        });
+        expect(family, '');
+        expect(path, '.');
+        expect(local, _local);
+        if (changeOwnerAfterProof) owner = _key;
+        return positiveProof
+            ? {
+                'verified': true,
+                'proofId': _proof,
+                'contentSha256': wrongDigest ? _identity : _sha,
+              }
+            : {'verified': false};
+      case 'androidUploadCompletionAck':
+        proofAcks++;
+        expect(options['ProofId'], _proof);
+        return {'acknowledged': true};
       case 'enqueue':
         enqueues++;
         expect(options['Tasks'], [
@@ -82,7 +113,8 @@ Map<String, Object?> _job({int size = 3}) => {
 
 class _Bridge {
   String? state;
-  int begins = 0, marks = 0, discards = 0;
+  int begins = 0, marks = 0, discards = 0, releases = 0, releaseAcks = 0;
+  bool attestedStaging = false;
   String family = '';
   bool changeOwnerAfterPick = false;
   bool cancelPicker = false;
@@ -101,7 +133,12 @@ class _Bridge {
     'family': family,
     'state': state,
     'discardable': state == 'ready',
-    if (state == 'queued') 'key': _key,
+    if (state == 'queued' || state == 'released') 'key': _key,
+    if (attestedStaging) ...{
+      'stagedIdentity': _identity,
+      'contentSha256': _sha,
+    },
+    if (state == 'released') 'proofId': _proof,
   };
 
   void install(WidgetTester t, _UploadCore core) {
@@ -137,6 +174,25 @@ class _Bridge {
           expect(call.arguments['id'], _id);
           expect(state, 'ready');
           discards++;
+          state = null;
+          return true;
+        case 'releaseCompletedRecoverableUpload':
+          expect(call.arguments, {
+            'account': _owner,
+            'id': _id,
+            'key': _key,
+            'stagedIdentity': _identity,
+            'contentSha256': _sha,
+            'proofId': _proof,
+          });
+          expect(state, anyOf('queued', 'released'));
+          releases++;
+          state = 'released';
+          return true;
+        case 'acknowledgeRecoverableUploadRelease':
+          expect(state, 'released');
+          expect(call.arguments['proofId'], _proof);
+          releaseAcks++;
           state = null;
           return true;
         case 'markRecoverableUploadQueued':
@@ -191,6 +247,98 @@ Future<void> _recovery(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets(
+    'transfer center automatically releases only new-format exact done copy',
+    (t) async {
+      final c = _UploadCore()
+        ..positiveProof = true
+        ..jobs = [
+          {..._job(), 'StagedIdentity': _identity, 'StagedContentSha256': _sha},
+        ];
+      final b = _Bridge()
+        ..state = 'queued'
+        ..attestedStaging = true;
+      await _launch(t, c, b);
+      await _tap(t, find.byTooltip('传输中心'));
+      expect(c.proofReads, 1);
+      expect(b.releases, 1);
+      expect(c.proofAcks, 1);
+      expect(b.releaseAcks, 1);
+      expect(c.enqueues, 0);
+      expect(find.text('fixture.txt'), findsOneWidget);
+    },
+  );
+  testWidgets(
+    'after ordinary queue is cleared only exact durable proof releases private copy',
+    (t) async {
+      final c = _UploadCore()..positiveProof = true;
+      final b = _Bridge()
+        ..state = 'queued'
+        ..attestedStaging = true;
+      await _launch(t, c, b);
+      await _recovery(t);
+      expect(c.proofReads, 1);
+      expect(b.releases, 1);
+      expect(c.proofAcks, 1);
+      expect(b.releaseAcks, 1);
+      expect(c.enqueues, 0);
+      expect(b.state, isNull);
+    },
+  );
+
+  testWidgets(
+    'ordinary completed row cannot substitute for absent or mismatched proof',
+    (t) async {
+      final c = _UploadCore()..jobs = [_job()];
+      final b = _Bridge()
+        ..state = 'queued'
+        ..attestedStaging = true;
+      await _launch(t, c, b);
+      await _recovery(t);
+      expect(c.proofReads, 1);
+      expect(b.releases, 0);
+      c.positiveProof = true;
+      c.wrongDigest = true;
+      await _tap(t, find.byTooltip('刷新待恢复上传'));
+      expect(c.proofReads, 2);
+      expect(b.releases, 0);
+      expect(b.state, 'queued');
+    },
+  );
+
+  testWidgets(
+    'account changes between terminal proof and release never call native',
+    (t) async {
+      final c = _UploadCore()
+        ..positiveProof = true
+        ..changeOwnerAfterProof = true;
+      final b = _Bridge()
+        ..state = 'queued'
+        ..attestedStaging = true;
+      await _launch(t, c, b);
+      await _recovery(t);
+      expect(c.proofReads, 1);
+      expect(b.releases, 0);
+      expect(c.proofAcks, 0);
+    },
+  );
+
+  testWidgets(
+    'restart after exact native unlink refences tombstone then acknowledges',
+    (t) async {
+      final c = _UploadCore();
+      final b = _Bridge()
+        ..state = 'released'
+        ..attestedStaging = true;
+      await _launch(t, c, b);
+      await _recovery(t);
+      expect(c.proofReads, 0);
+      expect(b.releases, 1);
+      expect(c.proofAcks, 1);
+      expect(b.releaseAcks, 1);
+      expect(c.enqueues, 0);
+    },
+  );
   testWidgets(
     'READY discard requires local-only confirmation and never enqueues',
     (t) async {

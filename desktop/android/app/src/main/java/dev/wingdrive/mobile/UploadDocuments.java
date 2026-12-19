@@ -41,7 +41,8 @@ final class UploadDocuments {
     static boolean handles(String method) {
         return method.equals("pickRecoverableUpload") || method.equals("listRecoverableUploads")
             || method.equals("beginRecoverableUpload") || method.equals("markRecoverableUploadQueued")
-            || method.equals("discardRecoverableUpload");
+            || method.equals("discardRecoverableUpload") || method.equals("releaseCompletedRecoverableUpload")
+            || method.equals("acknowledgeRecoverableUploadRelease");
     }
 
     boolean busy() { return state.busy(); }
@@ -71,7 +72,12 @@ final class UploadDocuments {
                 return;
             }
             String id = call.method.equals("listRecoverableUploads") ? null : text(args, "id");
-            String key = call.method.equals("markRecoverableUploadQueued") ? text(args, "key") : null;
+            boolean completion = call.method.equals("releaseCompletedRecoverableUpload") ||
+                call.method.equals("acknowledgeRecoverableUploadRelease");
+            String key = completion || call.method.equals("markRecoverableUploadQueued") ? text(args, "key") : null;
+            String proof = completion ? text(args, "proofId") : null;
+            String identity = completion ? text(args, "stagedIdentity") : null;
+            String sha = completion ? text(args, "contentSha256") : null;
             io.execute(() -> {
                 if (state.closed()) { result.error("closed", "文件选择器已关闭。", null); return; }
                 try {
@@ -81,6 +87,10 @@ final class UploadDocuments {
                         case "beginRecoverableUpload": result.success(uploads.begin(account, id)); break;
                         case "markRecoverableUploadQueued": result.success(uploads.markQueued(account, id, key)); break;
                         case "discardRecoverableUpload": result.success(uploads.discardReady(account, id)); break;
+                        case "releaseCompletedRecoverableUpload":
+                            result.success(uploads.releaseCompleted(account, id, key, proof, identity, sha)); break;
+                        case "acknowledgeRecoverableUploadRelease":
+                            result.success(uploads.acknowledgeRelease(account, id, key, proof, identity, sha)); break;
                         default: result.notImplemented();
                     }
                 } catch (Exception e) { recoveryError(result); }
@@ -154,7 +164,27 @@ final class UploadDocuments {
         // also needs a matching mount table entry, which is not needed here.
         return new RecoverableUploads(activity.getNoBackupFilesDir().toPath(), UploadDocuments::syncDirectory,
             RecoverableUploads.MAX_BYTES, BasicFileAttributes::fileKey,
-            directory -> new StatFs(directory.toString()).getAvailableBytes());
+            directory -> new StatFs(directory.toString()).getAvailableBytes(), UploadDocuments::stagedIdentity);
+    }
+
+    private static String stagedIdentity(Path local, BasicFileAttributes attrs) throws IOException {
+        try {
+            // Public StructStat nanos fields require API 27. NIO supplies
+            // the mtime nanos on our API 26 minimum.
+            var one = Os.lstat(local.toString());
+            var instant = attrs.lastModifiedTime().toInstant();
+            var two = Os.lstat(local.toString());
+            if (!attrs.isRegularFile() || !OsConstants.S_ISREG(one.st_mode) ||
+                one.st_mode != two.st_mode || one.st_dev != two.st_dev || one.st_ino != two.st_ino ||
+                one.st_nlink != 1 || two.st_nlink != 1 || one.st_size != attrs.size() ||
+                one.st_size != two.st_size || one.st_mtime != instant.getEpochSecond() ||
+                one.st_mtime != two.st_mtime || one.st_ctime != two.st_ctime)
+                throw new IOException("Private file changed");
+            return RecoverableUploads.stageIdentity(one.st_dev, one.st_ino, one.st_size,
+                instant.getEpochSecond(), instant.getNano(), one.st_ctime);
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("Cannot attest private upload file");
+        }
     }
 
     private static void syncDirectory(Path directory) throws IOException {

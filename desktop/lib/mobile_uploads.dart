@@ -5,6 +5,7 @@ const _uploadChannel = MethodChannel('wingdrive/documents');
 // expire locally; the late reply must never continue this action.
 const _uploadJournalReadDeadline = Duration(seconds: 10);
 final _queueKey = RegExp(r'^[a-f0-9]{32}$');
+final _stageHash = RegExp(r'^[a-f0-9]{64}$');
 final _uploadId = RegExp(
   r'^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$',
 );
@@ -32,6 +33,9 @@ class _UploadRow {
     state = fields[5] as String;
     final n = value['size'];
     final k = value['key'];
+    final identity = value['stagedIdentity'];
+    final content = value['contentSha256'];
+    final proof = value['proofId'];
     final parts = local.split('/');
     if (!_uploadId.hasMatch(id) ||
         !_safeDownloadLeaf(name) ||
@@ -48,28 +52,47 @@ class _UploadRow {
         n is! int ||
         n < 0 ||
         n > (8 << 30) ||
-        !const {'ready', 'uncertain', 'queued'}.contains(state) ||
-        (state == 'queued'
+        !const {'ready', 'uncertain', 'queued', 'released'}.contains(state) ||
+        (state == 'queued' || state == 'released'
             ? k is! String || !_queueKey.hasMatch(k)
-            : k != null)) {
+            : k != null) ||
+        (identity == null
+            ? content != null
+            : identity is! String ||
+                  !_stageHash.hasMatch(identity) ||
+                  content is! String ||
+                  !_stageHash.hasMatch(content)) ||
+        (state == 'released'
+            ? proof is! String || !_queueKey.hasMatch(proof) || identity == null
+            : proof != null)) {
       throw const FormatException();
     }
     size = n;
+    key = k as String?;
+    stagedIdentity = identity as String?;
+    contentSha256 = content as String?;
+    proofId = proof as String?;
     discardable = ready && value['discardable'] == true;
   }
 
   late final String id, local, name, family, directory, state;
   late final int size;
   late final bool discardable;
+  late final String? key, stagedIdentity, contentSha256, proofId;
   bool get ready => state == 'ready';
   bool get uncertain => state == 'uncertain';
+  bool get released => state == 'released';
+  bool get canCheckCompletion =>
+      (state == 'queued' || released) && stagedIdentity != null;
   bool same(_UploadRow other) =>
       id == other.id &&
       local == other.local &&
       name == other.name &&
       family == other.family &&
       directory == other.directory &&
-      size == other.size;
+      size == other.size &&
+      stagedIdentity == other.stagedIdentity &&
+      contentSha256 == other.contentSha256;
 
   String destination(Map<String, String> spaces) {
     final label = spaces[family];
@@ -92,10 +115,18 @@ class _UploadJob {
     this.done,
     this.size,
     this.file,
+    this.stagedIdentity,
+    this.contentSha256,
   );
   final String key, local, family, directory, state;
   final int done, size;
   final bool file;
+  final String? stagedIdentity, contentSha256;
+  bool get candidateForCompletion =>
+      file &&
+      state == 'done' &&
+      stagedIdentity != null &&
+      contentSha256 != null;
   String get name => local.split('/').last;
   bool get active => const {'queued', 'running', 'pausing'}.contains(state);
 
@@ -145,11 +176,16 @@ class _UploadJob {
           done,
           size,
           row['Dir'] == false && (bulk == null || bulk == ''),
+          safeStageHash(row['StagedIdentity']),
+          safeStageHash(row['StagedContentSha256']),
         ),
       );
     }
     return result;
   }
+
+  static String? safeStageHash(Object? value) =>
+      value is String && _stageHash.hasMatch(value) ? value : null;
 
   bool matches(_UploadRow row) =>
       file &&
@@ -273,6 +309,10 @@ class _UploadSession {
                     'Upload': true,
                     'Dir': false,
                     'Size': marked.size,
+                    if (marked.stagedIdentity != null) ...{
+                      'StagedIdentity': marked.stagedIdentity,
+                      'StagedContentSha256': marked.contentSha256,
+                    },
                   },
                 ],
               },
@@ -291,9 +331,98 @@ class _UploadSession {
     }
   }
 
+  Future<bool> releaseVerified(String owner, _UploadRow row) async {
+    if (!row.canCheckCompletion) return false;
+    final key = row.key!,
+        identity = row.stagedIdentity!,
+        sha = row.contentSha256!;
+    await check(owner);
+    final options = <String, Object>{
+      'Account': owner,
+      'Key': key,
+      'Size': row.size,
+      'StagedIdentity': identity,
+      'ContentSha256': sha,
+    };
+    Future<Object?> call(String op) => client
+        .call(
+          op,
+          family: row.family,
+          path: row.directory,
+          local: row.local,
+          options: options,
+        )
+        .timeout(_downloadDeadline);
+
+    // Absence, an ordinary done row, and byte counters never authorize an
+    // unlink. A native released row already has a durable matching tombstone;
+    // its remaining operations are acknowledgments, not deletion.
+    final Object? token;
+    if (row.released) {
+      token = row.proofId;
+    } else {
+      final proof = await call('androidUploadCompletionProof');
+      if (proof is! Map ||
+          proof['verified'] != true ||
+          proof['contentSha256'] != sha)
+        return false;
+      token = proof['proofId'];
+    }
+    if (token is! String || !_queueKey.hasMatch(token)) return false;
+    options['ProofId'] = token;
+    final nativeArgs = {
+      'account': owner,
+      'id': row.id,
+      'key': key,
+      'stagedIdentity': identity,
+      'contentSha256': sha,
+      'proofId': token,
+    };
+    await check(owner);
+    // Native may read a large copy. Don't time out and issue a concurrent
+    // retry while it holds the private storage executor. A recovered already
+    // released row only rechecks the tombstone and fences the empty directory.
+    final released = await _uploadChannel.invokeMethod<bool>(
+      'releaseCompletedRecoverableUpload',
+      nativeArgs,
+    );
+    if (released != true) return false;
+    await check(owner);
+    final ack = await call('androidUploadCompletionAck');
+    if (ack is! Map || ack['acknowledged'] != true) return false;
+    await check(owner);
+    return await _uploadChannel.invokeMethod<bool>(
+          'acknowledgeRecoverableUploadRelease',
+          nativeArgs,
+        ) ==
+        true;
+  }
+
   Future<List<_UploadRow>> inspect(String owner) async {
-    final staged = await rows(owner);
-    if (!staged.any((r) => r.uncertain)) return staged;
+    var staged = await rows(owner);
+    if (staged.any((r) => r.uncertain)) {
+      staged = await reconcileUncertain(owner, staged);
+    }
+    // Bound work per UI refresh. Once there is one positive release, refresh
+    // journal state before another independent attempt.
+    for (final row in staged.where((r) => r.canCheckCompletion).take(16)) {
+      try {
+        if (await releaseVerified(owner, row)) {
+          staged = await rows(owner);
+          break;
+        }
+      } catch (_) {
+        // An old core, failed probe, or state change must leave the source alone.
+        break;
+      }
+    }
+    return staged.where((r) => !r.released).toList();
+  }
+
+  Future<List<_UploadRow>> reconcileUncertain(
+    String owner,
+    List<_UploadRow> staged,
+  ) async {
     List<_UploadJob> jobs;
     try {
       jobs = _UploadJob.snapshot(
@@ -416,8 +545,9 @@ extension _BrowserUploads on _BrowserState {
       final written = await session.submit(owner, row);
       accepted = true;
       if (mounted && session.isCurrent() && !written) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已入队；待恢复记录可能暂未更新。')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('已入队；待恢复记录可能暂未更新。')));
       }
     });
     if (accepted && session.isCurrent()) await showDownloads();

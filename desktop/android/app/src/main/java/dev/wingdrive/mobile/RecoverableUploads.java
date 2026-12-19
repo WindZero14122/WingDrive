@@ -34,12 +34,20 @@ final class RecoverableUploads {
     static final long MAX_BYTES = 8L << 30;
     private static final int MAGIC = 0x57445531, MAX_METADATA = 16_384, DIGEST_BYTES = 32;
     private static final String RECORD = "intent", STARTED = "started", QUEUED = "queued";
+    private static final String RELEASED = "completed-release", RELEASE_ACK = "completed-release-acked";
+    private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
+    private static final int RELEASE_LENGTH = 195; // key, proof ID, identity, digest and newlines
     private static final byte[] START = {1}, DISCARD = {2};
     private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{32}");
     private static final Pattern ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
     private final Path base, journal;
     private final long maxBytes;
     private final SpaceProbe space;
+    private final StableIdentity stableIdentity;
+
+    interface StableIdentity {
+        String read(Path local, BasicFileAttributes attrs) throws IOException;
+    }
 
     interface SpaceProbe { long available(Path base) throws IOException; }
 
@@ -76,8 +84,15 @@ final class RecoverableUploads {
 
     RecoverableUploads(Path privateRoot, DirectorySync sync, long maxBytes,
                        Function<BasicFileAttributes, Object> fileIdentity, SpaceProbe space) throws IOException {
+        this(privateRoot, sync, maxBytes, fileIdentity, space, (local, attrs) -> null);
+    }
+
+    RecoverableUploads(Path privateRoot, DirectorySync sync, long maxBytes,
+                       Function<BasicFileAttributes, Object> fileIdentity, SpaceProbe space,
+                       StableIdentity stableIdentity) throws IOException {
         if (maxBytes < 0 || maxBytes > MAX_BYTES) throw new IOException("Invalid size bound");
         this.space = space;
+        this.stableIdentity = stableIdentity;
         this.fileIdentity = fileIdentity;
         this.maxBytes = maxBytes;
         this.base = privateRoot.toRealPath();
@@ -135,10 +150,11 @@ final class RecoverableUploads {
             Path data = attempt.directory(slot.resolve("data"));
             Path local = data.resolve(name);
             long size;
+            MessageDigest content = sha256();
             phase = Phase.COPY;
             try (InputStream in = source.open(); FileChannel out = attempt.file(local)) {
                 if (in == null) throw new IOException("Missing upload data");
-                size = copy(in, out, expected, budget);
+                size = copy(in, out, expected, budget, content);
                 phase = Phase.SYNC;
                 out.force(true);
             }
@@ -157,8 +173,16 @@ final class RecoverableUploads {
                 out.writeUTF(directory);
                 out.writeUTF(name);
                 out.writeLong(size);
-                String identity = copyIdentity(Files.readAttributes(local, BasicFileAttributes.class, NOFOLLOW_LINKS));
-                if (identity != null) out.writeUTF(identity);
+                BasicFileAttributes attrs = Files.readAttributes(local, BasicFileAttributes.class, NOFOLLOW_LINKS);
+                String identity = copyIdentity(attrs);
+                if (identity != null) {
+                    out.writeUTF(identity);
+                    String verified = stableIdentity.read(local, attrs);
+                    if (hex64(verified)) {
+                        out.writeUTF(verified);
+                        out.writeUTF(hex(content.digest()));
+                    }
+                }
             }
             byte[] payload = buf.toByteArray();
             buf.write(digest(payload));
@@ -336,7 +360,97 @@ final class RecoverableUploads {
         return true;
     }
 
+    boolean releaseCompleted(String account, String id, String key, String proofId,
+                             String stagedIdentity, String contentSha256) throws IOException {
+        byte[] proof = releaseBytes(key, proofId, stagedIdentity, contentSha256);
+        Map<String, Object> row = read(account, id, true);
+        requireCompletionRow(row, key, stagedIdentity, contentSha256);
+        Path slot = slot(account, id), data = slot.resolve("data");
+        Path local = data.resolve((String)row.get("name"));
+        Path marker = slot.resolve(RELEASED);
+        if ("released".equals(row.get("state"))) {
+            requireExact(marker, proof);
+            sync.force(slot);
+            sync.force(data);
+            return true;
+        }
+
+        Attempt watch = new Attempt(fileIdentity, base, journal, slot.getParent(), slot, data);
+        var original = watch.new Owned(local, false);
+        if (!watch.ownsParents() || !original.stillOwned() ||
+            !contentSha256.equals(hashPrivateCopy(local, (long)row.get("size"))))
+            throw new IOException("Private file differs from completed upload");
+
+        requireCompletionRow(read(account, id), key, stagedIdentity, contentSha256);
+        // Fence the exact approved receipt before removing the original inode.
+        // Replays of an interrupted release only accept the identical marker.
+        if (Files.notExists(marker, NOFOLLOW_LINKS)) writeNew(marker, proof);
+        else requireExact(marker, proof);
+        sync.force(slot);
+        if (!watch.ownsParents() || !original.stillOwned())
+            throw new IOException("Private file changed");
+        requireCompletionRow(read(account, id), key, stagedIdentity, contentSha256);
+        requireExact(marker, proof);
+        Files.delete(local);
+        sync.force(data);
+        return true;
+    }
+
+    boolean acknowledgeRelease(String account, String id, String key, String proofId,
+                               String stagedIdentity, String contentSha256) throws IOException {
+        byte[] proof = releaseBytes(key, proofId, stagedIdentity, contentSha256);
+        var row = read(account, id, true);
+        requireCompletionRow(row, key, stagedIdentity, contentSha256);
+        if (!"released".equals(row.get("state"))) throw new IOException("Release is not complete");
+        Path slot = slot(account, id);
+        requireExact(slot.resolve(RELEASED), proof);
+        sync.force(slot.resolve("data"));
+        Path ack = slot.resolve(RELEASE_ACK);
+        if (Files.notExists(ack, NOFOLLOW_LINKS)) writeNew(ack, proof);
+        else requireExact(ack, proof);
+        sync.force(slot);
+        return true;
+    }
+
+    private static void requireCompletionRow(Map<String, Object> row, String key,
+                                             String identity, String sha) throws IOException {
+        if ((!"queued".equals(row.get("state")) && !"released".equals(row.get("state"))) ||
+            !key.equals(row.get("key")) || !identity.equals(row.get("stagedIdentity")) ||
+            !sha.equals(row.get("contentSha256")))
+            throw new IOException("Completed upload does not match private copy");
+    }
+
+    private static byte[] releaseBytes(String key, String proofId, String identity, String sha) throws IOException {
+        if (key == null || !TOKEN.matcher(key).matches() || proofId == null || !TOKEN.matcher(proofId).matches() ||
+            !hex64(identity) || !hex64(sha))
+            throw new IOException("Invalid completion proof");
+        return (key + "\n" + proofId + "\n" + identity + "\n" + sha).getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static void requireExact(Path path, byte[] expected) throws IOException {
+        if (!Arrays.equals(bounded(path, RELEASE_LENGTH), expected)) throw new IOException("Invalid release marker");
+    }
+
+    private static String hashPrivateCopy(Path local, long expected) throws IOException {
+        MessageDigest content = sha256();
+        long remaining = expected;
+        try (InputStream in = Files.newInputStream(local, NOFOLLOW_LINKS)) {
+            byte[] buf = new byte[128 * 1024];
+            for (int n; (n = in.read(buf)) != -1;) {
+                if (n == 0 || n > remaining) throw new IOException("Private file changed");
+                remaining -= n;
+                content.update(buf, 0, n);
+            }
+        }
+        if (remaining != 0) throw new IOException("Private file changed");
+        return hex(content.digest());
+    }
+
     private Map<String, Object> read(String account, String id) throws IOException {
+        return read(account, id, false);
+    }
+
+    private Map<String, Object> read(String account, String id, boolean includeAcked) throws IOException {
         Path slot = slot(account, id);
         byte[] bytes = bounded(slot.resolve(RECORD), MAX_METADATA);
         if (bytes.length <= DIGEST_BYTES) throw new IOException("Invalid upload record");
@@ -351,28 +465,63 @@ final class RecoverableUploads {
             validateName(name);
             long size = in.readLong();
             String originalIdentity = in.available() == 0 ? null : in.readUTF();
-            if (size < 0 || size > MAX_BYTES ||
-                (originalIdentity != null && originalIdentity.length() != 64) || in.read() != -1)
+            String stagedIdentity = in.available() == 0 ? null : in.readUTF();
+            String content = stagedIdentity == null ? null : in.readUTF();
+            if (size < 0 || size > MAX_BYTES || (originalIdentity != null && !hex64(originalIdentity)) ||
+                (stagedIdentity != null && (!hex64(stagedIdentity) || !hex64(content))) || in.read() != -1)
                 throw new IOException("Invalid upload record");
             Path data = slot.resolve("data");
             requireDirectory(data);
             Path local = data.resolve(name);
-            BasicFileAttributes attrs = Files.readAttributes(local, BasicFileAttributes.class, NOFOLLOW_LINKS);
-            if (!attrs.isRegularFile() || attrs.size() != size) throw new IOException("Invalid staged upload");
-            if (originalIdentity != null && !originalIdentity.equals(copyIdentity(attrs)))
-                throw new IOException("Private file changed");
             Path started = slot.resolve(STARTED), queued = slot.resolve(QUEUED);
-            if (Files.notExists(started, NOFOLLOW_LINKS) && Files.notExists(queued, NOFOLLOW_LINKS))
-                return row(id, local, name, size, family, directory, "ready", null, originalIdentity != null);
-            try {
-                if (Arrays.equals(bounded(started, START.length), START)) {
-                    String key = new String(bounded(queued, 32), StandardCharsets.US_ASCII);
-                    if (TOKEN.matcher(key).matches())
-                        return row(id, local, name, size, family, directory, "queued", key, false);
+            String key = queuedKey(started, queued);
+            Map<String, Object> result;
+            if (Files.notExists(local, NOFOLLOW_LINKS)) {
+                // Missing data is never evidence by itself. Require the exact
+                // release tombstone written before an authorized unlink.
+                if (key == null || stagedIdentity == null) throw new IOException("Private copy missing");
+                Path released = slot.resolve(RELEASED), acked = slot.resolve(RELEASE_ACK);
+                byte[] marker = bounded(released, RELEASE_LENGTH);
+                String[] fields = new String(marker, StandardCharsets.US_ASCII).split("\n", -1);
+                if (fields.length != 4 ||
+                    !Arrays.equals(marker, releaseBytes(key, fields[1], stagedIdentity, content)))
+                    throw new IOException("Invalid release marker");
+                if (!Files.notExists(acked, NOFOLLOW_LINKS)) {
+                    if (!includeAcked) throw new IOException("Release finalized");
+                    requireExact(acked, marker);
                 }
-            } catch (IOException ignored) { /* Missing/partial/unsafe marker cannot be replayed. */ }
-            return row(id, local, name, size, family, directory, "uncertain", null, false);
+                result = row(id, local, name, size, family, directory, "released", key, false);
+                result.put("proofId", fields[1]);
+            } else {
+                BasicFileAttributes attrs = Files.readAttributes(local, BasicFileAttributes.class, NOFOLLOW_LINKS);
+                if (!attrs.isRegularFile() || attrs.size() != size ||
+                    (originalIdentity != null && !originalIdentity.equals(copyIdentity(attrs))) ||
+                    (stagedIdentity != null && !stagedIdentity.equals(stableIdentity.read(local, attrs))))
+                    throw new IOException("Private file changed");
+                if (!Files.notExists(slot.resolve(RELEASE_ACK), NOFOLLOW_LINKS) ||
+                    (key == null && !Files.notExists(slot.resolve(RELEASED), NOFOLLOW_LINKS)))
+                    throw new IOException("Unexpected completed release metadata");
+                if (Files.notExists(started, NOFOLLOW_LINKS) && Files.notExists(queued, NOFOLLOW_LINKS))
+                    result = row(id, local, name, size, family, directory, "ready", null, originalIdentity != null);
+                else if (key != null) result = row(id, local, name, size, family, directory, "queued", key, false);
+                else result = row(id, local, name, size, family, directory, "uncertain", null, false);
+            }
+            if (stagedIdentity != null) {
+                result.put("stagedIdentity", stagedIdentity);
+                result.put("contentSha256", content);
+            }
+            return result;
         }
+    }
+
+    private static String queuedKey(Path started, Path queued) {
+        try {
+            if (Arrays.equals(bounded(started, START.length), START)) {
+                String key = new String(bounded(queued, 32), StandardCharsets.US_ASCII);
+                if (TOKEN.matcher(key).matches()) return key;
+            }
+        } catch (IOException ignored) { /* Missing/partial/unsafe marker cannot be replayed. */ }
+        return null;
     }
 
     private Path slot(String account, String id) throws IOException {
@@ -401,7 +550,7 @@ final class RecoverableUploads {
         return row;
     }
 
-    private static long copy(InputStream in, FileChannel out, long expected, long budget) throws IOException {
+    private static long copy(InputStream in, FileChannel out, long expected, long budget, MessageDigest content) throws IOException {
         byte[] buf = new byte[128 * 1024];
         long total = 0, limit = expected >= 0 ? expected : budget;
         for (int count; (count = in.read(buf)) != -1;) {
@@ -414,6 +563,7 @@ final class RecoverableUploads {
             if (count > limit - total) throw new StageFailure(Phase.SIZE);
             total += count;
             write(out, ByteBuffer.wrap(buf, 0, count));
+            content.update(buf, 0, count);
         }
         if (expected >= 0 && total != expected) throw new StageFailure(Phase.SIZE);
         return total;
@@ -444,16 +594,30 @@ final class RecoverableUploads {
         Object key = fileIdentity.apply(attrs);
         if (key == null || !attrs.isRegularFile()) return null;
         String value = key + "\n" + attrs.size() + "\n" + attrs.lastModifiedTime() + "\n" + attrs.creationTime();
-        StringBuilder hex = new StringBuilder(64);
-        for (byte b : digest(value.getBytes(StandardCharsets.UTF_8))) {
+        return hex(digest(value.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    static String stageIdentity(long dev, long ino, long size, long seconds, int nanos, long changedSeconds) {
+        String value = "WDS1\n" + Long.toUnsignedString(dev) + "\n" + Long.toUnsignedString(ino) + "\n" + size +
+            "\n" + seconds + "\n" + nanos + "\n" + changedSeconds + "\n";
+        return hex(digest(value.getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    private static boolean hex64(String value) { return value != null && SHA256.matcher(value).matches(); }
+
+    private static String hex(byte[] digest) {
+        StringBuilder hex = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
             hex.append(Character.forDigit((b >>> 4) & 15, 16));
             hex.append(Character.forDigit(b & 15, 16));
         }
         return hex.toString();
     }
 
-    private static byte[] digest(byte[] data) {
-        try { return MessageDigest.getInstance("SHA-256").digest(data); }
+    private static byte[] digest(byte[] data) { return sha256().digest(data); }
+
+    private static MessageDigest sha256() {
+        try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
