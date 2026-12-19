@@ -1,6 +1,6 @@
-# WingDrive 0.6.9 (Windows x64 开发预览)
+# WingDrive 0.6.10 (Windows x64 开发预览)
 
-天翼云盘第三方客户端。安装版运行 `dist/WingDrive-0.6.9-windows-x64-setup.exe`，仅安装给当前用户；便携版解压 `dist/WingDrive-windows-x64.zip` 后运行 `WingDrive.exe`，保留同目录的 `wing-core.exe`、DLL 和 data。更新前请退出客户端，安装版与便携版使用独立程序目录，共用当前 Windows 用户的本地数据。更新清单签名不等于 Windows Authenticode 代码签名，程序仍未做代码签名。
+天翼云盘第三方客户端。安装版运行 `dist/WingDrive-0.6.10-windows-x64-setup.exe`，仅安装给当前用户；便携版解压 `dist/WingDrive-windows-x64.zip` 后运行 `WingDrive.exe`，保留同目录的 `wing-core.exe`、DLL 和 data。更新前请退出客户端，安装版与便携版使用独立程序目录，共用当前 Windows 用户的本地数据。更新清单签名不等于 Windows Authenticode 代码签名，程序仍未做代码签名。
 
 **升级注意**：从 0.6.0 起，首次读取每个账号的旧队列时，先在同一目录建临时 SQLite 库，回读比对成功后原子替换，保留原文件名和账号锁。0.6.0 以前的版本不能读取迁移后的队列。需要回退时，请在升级前退出所有客户端并备份 `%LOCALAPPDATA%\WingDrive`，不要交替使用新旧版。
 
@@ -9,6 +9,8 @@
 `desktop/` 是独立 Flutter 入口，复用红枫 Windows runner。`core/` 是随包启动的 Go 核心，通过标准输入输出收发 JSON，仅在用户挂载虚拟磁盘时临时开启回环 WebDAV 服务。
 
 ## 当前功能
+
+- Windows 0.6.10 distinguishes a different sign-in account from unavailable same-account proof. If a full authenticated login name is unavailable, use the official cloud189 website for recycle or sharing; the existing authorization check remains mandatory.
 
 - Windows 修复：固定品牌区和账号区不再被滚动侧栏的选中底色遮挡。本次只提供 Windows x64 安装版和便携版，不包含 Android 安装包。
 
