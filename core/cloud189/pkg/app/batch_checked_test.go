@@ -106,3 +106,44 @@ func TestCheckedBatchCanRetryStatusButDoesNotResolveCollision(t *testing.T) {
 		t.Fatalf("error=%v create=%d poll=%d refresh=%d other=%d", err, created.Load(), polled.Load(), refreshed.Load(), unexpected.Load())
 	}
 }
+func TestCheckedReceiptAndRedirect(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		redirect, ok  bool
+	}{
+		{"positive", `{"taskId":"task","taskStatus":4,"subTaskCount":1,"successedCount":1,"failedCount":0,"skipCount":0}`, false, true},
+		{"missing-counts", `{"taskStatus":4}`, false, false},
+		{"missing-failed", `{"taskStatus":4,"subTaskCount":1,"successedCount":1,"skipCount":0}`, false, false},
+		{"zero", `{"taskStatus":4,"subTaskCount":1,"successedCount":0,"failedCount":0,"skipCount":0}`, false, false},
+		{"contradictory", `{"taskStatus":4,"subTaskCount":1,"successedCount":1,"failedCount":1,"skipCount":0}`, false, false},
+		{"mismatch", `{"taskId":"other","taskStatus":4,"subTaskCount":1,"successedCount":1,"failedCount":0,"skipCount":0}`, false, false},
+		{"redirect", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls, alternate atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/batch/createBatchTask.action":
+					calls.Add(1)
+					_, _ = io.WriteString(w, `{"taskId":"task"}`)
+				case "/batch/checkBatchTask.action":
+					if tc.redirect {
+						w.Header().Set("Location", "/alternate")
+						w.WriteHeader(307)
+						return
+					}
+					_, _ = io.WriteString(w, tc.payload)
+				default:
+					alternate.Add(1)
+				}
+			}))
+			defer srv.Close()
+			iv := invoker.NewInvoker(srv.URL, func(context.Context) error { return nil }, &invoker.Config{})
+			d := drive.New(checkedBatchFixture{batch: batchTaskClient{invoker: iv, scope: invoker.PersonalScope}})
+			err := d.ApplyCheckedTransfer(context.Background(), "copy", ".", drive.Selection{Name: "source", ID: "source-id"}, d, "destination", "target")
+			if (tc.ok && err != nil) || (!tc.ok && err != drive.ErrTransferUncertain) || calls.Load() != 1 || alternate.Load() != 0 {
+				t.Fatalf("err=%v creates=%d alternate=%d", err, calls.Load(), alternate.Load())
+			}
+		})
+	}
+}

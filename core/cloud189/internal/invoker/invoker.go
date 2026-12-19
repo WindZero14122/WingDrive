@@ -16,6 +16,7 @@ import (
 )
 
 type Invoker struct {
+	quiet   bool
 	url     string
 	http    *http.Client
 	conf    *Config
@@ -94,7 +95,7 @@ func (i *Invoker) DoWithResp(req *http.Request) (*http.Response, error) {
 	}
 	resp, err := i.http.Do(req)
 	val := os.Getenv("189_MODE")
-	if val == "1" {
+	if val == "1" && !i.quiet {
 		rdata, _ := httputil.DumpRequest(req, true)
 		fmt.Println(string(rdata))
 		data, _ := httputil.DumpResponse(resp, true)
@@ -253,4 +254,15 @@ func (i *Invoker) PostScopedOnce(ctx context.Context, scope Scope, path string, 
 		return rsp
 	}
 	return nil
+}
+
+// PostScopedReadNoRedirect retains session refresh for a read-only POST to
+// the same configured endpoint but never follows 3xx to a different target.
+func (i *Invoker) PostScopedReadNoRedirect(ctx context.Context, scope Scope, path string, query, params url.Values, data any) error {
+	client := *i.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	local := *i
+	local.http = &client
+	local.quiet = true
+	return local.PostScopedContext(ctx, scope, path, query, params, data)
 }

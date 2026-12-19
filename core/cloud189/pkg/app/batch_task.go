@@ -145,8 +145,20 @@ func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) (err err
 		}
 		params := url.Values{"taskId": {taskID}, "type": {kind}}
 		var response batchTaskResponse
-		if err := b.invoker.PostScopedContext(ctx, b.scope, "/batch/checkBatchTask.action", query, params, &response); err != nil {
+		var checkedPayload json.RawMessage
+		var result any = &response
+		checked := pkg.IsCheckedTransfer(ctx)
+		poll := b.invoker.PostScopedContext
+		if checked {
+			result = &checkedPayload
+			poll = b.invoker.PostScopedReadNoRedirect
+		}
+		if err := poll(ctx, b.scope, "/batch/checkBatchTask.action", query, params, result); err != nil {
 			return err
+		}
+		if checked && (json.Unmarshal(checkedPayload, &response) != nil ||
+			!checkedTaskIdentity(checkedPayload, taskID) || response.ResCode != 0) {
+			return pkg.ErrTransferUncertain
 		}
 		observeTask(ctx, response)
 		switch {
@@ -161,6 +173,12 @@ func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) (err err
 				return err
 			}
 		case response.TaskStatus == taskDone:
+			if checked {
+				if !checkedSingleReceipt(checkedPayload) {
+					return pkg.ErrTransferUncertain
+				}
+				return nil
+			}
 			if b.conflict == ConflictSkip {
 				// dealWay=1 reports skipped entries as success on the server
 				// (successedCount=0, skipCount=1, taskStatus=4).
@@ -178,6 +196,40 @@ func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) (err err
 		}
 	}
 	return fmt.Errorf("批处理任务超时: %s", taskID)
+}
+
+func checkedTaskIdentity(data json.RawMessage, taskID string) bool {
+	var value struct {
+		TaskID json.RawMessage `json:"taskId"`
+	}
+	if json.Unmarshal(data, &value) != nil {
+		return false
+	}
+	if len(value.TaskID) == 0 {
+		return true
+	}
+	var echoed string
+	return json.Unmarshal(value.TaskID, &echoed) == nil && echoed == taskID
+}
+
+func checkedSingleReceipt(data json.RawMessage) bool {
+	var value struct {
+		Tasks   *int            `json:"subTaskCount"`
+		Success *int            `json:"successedCount"`
+		Failed  *int            `json:"failedCount"`
+		Skipped *int            `json:"skipCount"`
+		FileIDs json.RawMessage `json:"successedFileIdList"`
+	}
+	if json.Unmarshal(data, &value) != nil ||
+		value.Tasks == nil || *value.Tasks != 1 || value.Success == nil || *value.Success != 1 ||
+		value.Failed == nil || *value.Failed != 0 || value.Skipped == nil || *value.Skipped != 0 {
+		return false
+	}
+	if len(value.FileIDs) == 0 {
+		return true
+	}
+	var ids []json.Number
+	return json.Unmarshal(value.FileIDs, &ids) == nil && len(ids) == 1 && ids[0] != ""
 }
 
 type conflictInfoResp struct {

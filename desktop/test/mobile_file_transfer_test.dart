@@ -128,6 +128,16 @@ void main() {
       expect(find.textContaining('先刷新相关目录核对'), findsOneWidget);
       expect(find.textContaining('private provider response'), findsNothing);
       await t.pump(const Duration(seconds: 30));
+      c.failAfterSubmission = false;
+      await t.longPress(find.text('sample.txt'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      await _tap(t, find.text('复制到…'));
+      await _tap(t, find.text('家庭云').last);
+      await _tap(t, find.text('复制到此处'));
+      await _tap(t, find.widgetWithText(FilledButton, '确认复制'));
+      expect(find.textContaining('本次会话不会重复提交'), findsOneWidget);
+
       expect(c.writes.length, 1);
       expect(c.destinationLists, 0);
     },

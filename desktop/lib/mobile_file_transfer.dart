@@ -69,6 +69,14 @@ extension _BrowserFileTransfer on _BrowserState {
               target.family.isNotEmpty &&
               target.family != action.family))
         return;
+      final transfer = (owner, action.family, id, target.family, target.id);
+      if (unconfirmedFileTransfers.contains(transfer)) {
+        throw '上一次操作尚未确认，本次会话不会重复提交。请刷新相关目录核对。';
+      }
+      if (unconfirmedFileTransfers.length >= 128) {
+        throw '待核对的操作过多，未提交。请刷新相关目录核对。';
+      }
+      unconfirmedFileTransfers.add(transfer);
       try {
         await action.client
             .call(
@@ -85,10 +93,11 @@ extension _BrowserFileTransfer on _BrowserState {
                 ],
               },
             )
-            .timeout(_downloadDeadline);
+            .timeout(const Duration(seconds: 50));
       } catch (_) {
         throw '未收到确认。请先刷新相关目录核对，不要直接重试。';
       }
+      if (action.isCurrent()) unconfirmedFileTransfers.remove(transfer);
       completed = true;
     });
     if (completed && action.isCurrent())

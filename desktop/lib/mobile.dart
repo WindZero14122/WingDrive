@@ -37,6 +37,8 @@ class _Browser extends StatefulWidget {
 class _BrowserState extends State<_Browser> {
   Core? core;
   final Set<(String, String, String)> unconfirmedDownloads = {};
+  final Set<(String, String, String, String, String)> unconfirmedFileTransfers =
+      {};
   bool signed = false, busy = false;
   bool drawerOpen = false;
   bool? _wasWide;
@@ -69,6 +71,7 @@ class _BrowserState extends State<_Browser> {
     core?.close();
     final c = core = widget.create();
     unconfirmedDownloads.clear();
+    unconfirmedFileTransfers.clear();
     setState(() {
       busy = true;
       signed = false;
