@@ -97,6 +97,7 @@ func TestUnconfirmedUploadRetryAfterRestartOnlyChecksReceipt(t *testing.T) {
 		}, Key: key, State: "failed", Done: int64(len(data)), Error: "unconfirmed"},
 		Checkpoint:     app.UploadCheckpoint{MD5: digest},
 		ReceiptPending: true,
+		ReceiptParent:  ".",
 	}}
 	if err := q.save(); err != nil {
 		t.Fatal(err)
@@ -147,7 +148,7 @@ func TestUnconfirmedUploadRetryAfterRestartOnlyChecksReceipt(t *testing.T) {
 	}
 	cloud.visible = receiptEntry{name: name, size: int64(len(data)), digest: digest}
 	got := driveOne(q)
-	if got.State != "done" || got.ReceiptPending || got.Checkpoint != (app.UploadCheckpoint{}) {
+	if got.State != "done" || got.ReceiptPending || got.ReceiptParent != "" || got.Checkpoint != (app.UploadCheckpoint{}) {
 		t.Fatalf("matching receipt did not complete: %+v", got)
 	}
 	q = open()
@@ -186,20 +187,20 @@ func TestOrdinaryUploadCommitIntentSurvivesCrash(t *testing.T) {
 		}, Key: key, State: "running"},
 	}
 	broken := &transferQueue{file: filepath.Join(dir, "nonexistent", "queue.dpapi"), items: []*transfer{item}}
-	if err := broken.recordUploadCommit(item, digest); !errors.Is(err, errQueue) || item.ReceiptPending || item.Checkpoint.MD5 != "" {
+	if err := broken.recordUploadCommit(item, digest, "."); !errors.Is(err, errQueue) || item.ReceiptPending || item.ReceiptParent != "" || item.Checkpoint.MD5 != "" {
 		t.Fatalf("no durable write must abort the commit, without changing the in-memory marker: %v", err)
 	}
 	q := open()
 	q.items = []*transfer{item}
-	if err := q.recordUploadCommit(item, digest); err != nil {
+	if err := q.recordUploadCommit(item, digest, "."); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.recordUploadCommit(item, strings.Repeat("f", 32)); !errors.Is(err, errQueue) || item.Checkpoint.MD5 != digest {
+	if err := q.recordUploadCommit(item, strings.Repeat("f", 32), "new-parent"); !errors.Is(err, errQueue) || item.Checkpoint.MD5 != digest || item.ReceiptParent != "." {
 		t.Fatal("a duplicate callback must not mutate intent or authorize a second send", err)
 	}
 	q = open() // Recovery after the possible commit. The original item was never finalized.
 	item = q.items[0]
-	if item.State != "paused" || !item.ReceiptPending || item.Checkpoint.MD5 != digest {
+	if item.State != "paused" || !item.ReceiptPending || item.ReceiptParent != "." || item.Checkpoint.MD5 != digest {
 		t.Fatalf("crash erased the pending receipt: %+v", item)
 	}
 	if err := q.command(request{Op: "restart", ID: key}); err != nil {
