@@ -492,6 +492,9 @@ class _BrowserState extends State<_Browser> {
                             final row = entries[i];
                             final dir = row['Dir'] as bool;
                             return WingDriveFileRow(
+                              // A replacement at the same index must not
+                              // inherit a gesture started on the old row.
+                              key: ObjectKey(row),
                               enabled: !busy,
                               directory: dir,
                               title: row['Name'],

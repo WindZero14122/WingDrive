@@ -97,10 +97,17 @@ extension _BrowserSpaceActions on _BrowserState {
     });
   }
 
-  Future<void> changeSpaceEntry([Map? selected]) async {
-    final action = currentSpaceAction();
-    if (action == null || (selected != null && !entries.contains(selected)))
+  Future<void> changeSpaceEntry([
+    Map? selected,
+    _SpaceAction? captured,
+    String? capturedOwner,
+  ]) async {
+    final action = captured ?? currentSpaceAction();
+    if (action == null ||
+        !action.isCurrent() ||
+        (selected != null && !entries.contains(selected))) {
       return;
+    }
     final source = selected?['Name'], id = selected?['ID'];
     final rename = selected != null;
     if (rename &&
@@ -115,7 +122,8 @@ extension _BrowserSpaceActions on _BrowserState {
         '${spaces[action.family] ?? (action.family.isEmpty ? '个人云' : '家庭云')} · /${action.directory == '.' ? '' : action.directory}';
     bool succeeded = false;
     await run(() async {
-      final owner = await action.account();
+      final owner = capturedOwner ?? await action.account();
+      if (capturedOwner != null) await action.check(capturedOwner);
       if (!mounted || !action.isCurrent()) return;
       final next = await _spaceNameDialog(
         context,

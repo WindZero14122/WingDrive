@@ -4,7 +4,43 @@ typedef _TransferTarget = ({String family, String path, String id});
 
 extension _BrowserFileTransfer on _BrowserState {
   Future<void> showEntryActions(Map row) async {
-    if (busy || !signed || !entries.contains(row)) return;
+    final source = currentSpaceAction();
+    final name = row['Name'], id = row['ID'], isDir = row['Dir'];
+    if (source == null ||
+        name is! String ||
+        !_safeDownloadLeaf(name) ||
+        id is! String ||
+        id.isEmpty ||
+        isDir is! bool) {
+      return;
+    }
+    final revision = entries;
+    bool sameSelection() =>
+        source.isCurrent() &&
+        identical(entries, revision) &&
+        entries.contains(row) &&
+        row['Name'] == name &&
+        row['ID'] == id &&
+        row['Dir'] == isDir &&
+        entries
+                .whereType<Map>()
+                .where((item) => item['ID'] == id && item['Dir'] == isDir)
+                .take(2)
+                .length ==
+            1;
+    if (!sameSelection()) return;
+    final action = _SpaceAction(
+      source.client,
+      source.family,
+      source.directory,
+      sameSelection,
+    );
+    String? capturedOwner;
+    await run(() async {
+      capturedOwner = await action.account();
+    });
+    final owner = capturedOwner;
+    if (!mounted || owner == null || !action.isCurrent()) return;
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -12,6 +48,17 @@ extension _BrowserFileTransfer on _BrowserState {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Semantics(
+                header: true,
+                child: Text(
+                  '所选项目：$name',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
             ListTile(
               title: const Text('重命名'),
               onTap: () => Navigator.pop(context, 'rename'),
@@ -28,27 +75,25 @@ extension _BrowserFileTransfer on _BrowserState {
         ),
       ),
     );
-    if (!mounted || choice == null || !entries.contains(row)) return;
+    if (!mounted || choice == null || !action.isCurrent()) return;
     if (choice == 'rename') {
-      await changeSpaceEntry(row);
+      await changeSpaceEntry(row, action, owner);
     } else {
-      await _transferEntry(row, move: choice == 'move');
+      await _transferEntry(action, owner, name, id, move: choice == 'move');
     }
   }
 
-  Future<void> _transferEntry(Map row, {required bool move}) async {
-    final action = currentSpaceAction();
-    final name = row['Name'], id = row['ID'];
-    if (action == null ||
-        !entries.contains(row) ||
-        name is! String ||
-        !_safeDownloadLeaf(name) ||
-        id is! String ||
-        id.isEmpty)
-      return;
+  Future<void> _transferEntry(
+    _SpaceAction action,
+    String owner,
+    String name,
+    String id, {
+    required bool move,
+  }) async {
+    if (!action.isCurrent()) return;
     var completed = false;
     await run(() async {
-      final owner = await action.account();
+      await action.check(owner);
       final choices = await _transferSpaces(
         action,
         move: move,
