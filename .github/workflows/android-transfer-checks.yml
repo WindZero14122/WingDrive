@@ -17,7 +17,7 @@ jobs:
   windows-core:
     name: Windows shared Go core
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 35
     env:
       GOTOOLCHAIN: local
       GOPROXY: 'off'
@@ -50,7 +50,8 @@ jobs:
             throw 'Unexpected Go toolchain'
           }
           foreach ($module in @('core', 'core/cloud189')) {
-            go -C $module test -mod=readonly -count=1 ./...
+            # Keep the full 500,000-row Windows regression on cold runners.
+            go -C $module test -mod=readonly -count=1 -timeout=30m ./...
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             go -C $module vet -mod=readonly ./...
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
