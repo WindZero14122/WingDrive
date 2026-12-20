@@ -25,6 +25,7 @@ var errDuplicate = errors.New("duplicate destination")
 var errLocalUploadMissing = errors.New("local upload source missing")
 
 type transferSpec struct {
+	androidStagePreflight   string // derived locally; never serialized
 	StagedIdentity          string `json:",omitempty"`
 	StagedContentSha256     string `json:",omitempty"`
 	Dir                     bool
@@ -275,6 +276,9 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := q.preflightAndroidStages(ctx, expanded); err != nil {
+			return nil, err
+		}
 		r.Tasks = expanded
 	}
 	q.mu.Lock()
@@ -363,10 +367,11 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 				return fs.ErrInvalid
 			}
 			if t.StagedIdentity != "" || t.StagedContentSha256 != "" {
-				if !q.androidProofs || backup != "" || t.Dir || spec.Size != info.Size() || !lowerHexToken(t.StagedIdentity, 64) || !lowerHexToken(t.StagedContentSha256, 64) || !q.verifyAndroidStage(t, info) {
+				if !q.androidProofs || backup != "" || t.Dir || spec.Size != info.Size() || !lowerHexToken(t.StagedIdentity, 64) || !lowerHexToken(t.StagedContentSha256, 64) || !q.acceptAndroidStage(t, info) {
 					return fs.ErrInvalid
 				}
 			}
+			t.androidStagePreflight = ""
 			t.Size = info.Size()
 			if t.Dir {
 				t.Size = 0

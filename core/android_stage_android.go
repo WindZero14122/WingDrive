@@ -22,14 +22,102 @@ func androidSlotID(id string) bool {
 	}
 	return lowerHexToken(strings.ReplaceAll(id, "-", ""), 32)
 }
-func androidStageIdentity(info fs.FileInfo) string {
+
+func androidStageIdentityPrecision(info fs.FileInfo, expected string) (matched, javaMicros bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || st.Nlink != 1 {
+		return false, false
+	}
+	fingerprint := func(nanos int64) string {
+		value := fmt.Sprintf("WDS1\n%d\n%d\n%d\n%d\n%d\n%d\n", st.Dev, st.Ino, st.Size, st.Mtim.Sec, nanos, st.Ctim.Sec)
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+	}
+	nanos := int64(st.Mtim.Nsec)
+	if fingerprint(nanos) == expected {
+		return true, false
+	}
+	// Older Android Java NIO FileTime can truncate kernel mtime to
+	// microseconds. Acceptance of this precise alternate representation
+	// requires a full-content preflight before enqueue.
+	roundedNanos := nanos / 1000 * 1000
+	javaMicros = roundedNanos != nanos && fingerprint(roundedNanos) == expected
+	return javaMicros, javaMicros
+}
+
+func androidStageIdentityMatches(info fs.FileInfo, expected string) bool {
+	matched, _ := androidStageIdentityPrecision(info, expected)
+	return matched
+}
+
+// The stamp is process-local, never sent to Dart or saved. It includes the
+// original full native timestamps, even when WDS1 used the Java NIO precision.
+func (q *transferQueue) androidStagePreflightStamp(spec transferSpec, info fs.FileInfo) string {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.Mode().IsRegular() || st.Nlink != 1 {
 		return ""
 	}
-	v := fmt.Sprintf("WDS1\n%d\n%d\n%d\n%d\n%d\n%d\n", st.Dev, st.Ino, st.Size, st.Mtim.Sec, st.Mtim.Nsec, st.Ctim.Sec)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(v)))
+	value := fmt.Sprintf("%q\n%q\n%q\n%q\n%q\n%q\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n",
+		q.owner, spec.Local, spec.Family, spec.Path, spec.StagedIdentity, spec.StagedContentSha256,
+		st.Dev, st.Ino, st.Mode, st.Nlink, st.Size, st.Mtim.Sec, st.Mtim.Nsec, st.Ctim.Sec, st.Ctim.Nsec)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
 }
+
+func (q *transferQueue) preflightAndroidStages(ctx context.Context, specs []transferSpec) error {
+	for i := range specs {
+		spec := &specs[i]
+		if spec.StagedIdentity == "" && spec.StagedContentSha256 == "" {
+			continue
+		}
+		if !q.androidProofs || !spec.Upload || spec.Dir || !lowerHexToken(spec.StagedIdentity, 64) ||
+			!lowerHexToken(spec.StagedContentSha256, 64) {
+			return fs.ErrInvalid
+		}
+		spec.androidStagePreflight = ""
+		info, err := os.Lstat(spec.Local)
+		if err != nil {
+			return err
+		}
+		t := &transfer{transferView: transferView{transferSpec: *spec}}
+		if !q.verifyAndroidStage(t, info) {
+			return fs.ErrInvalid
+		}
+		_, javaMicros := androidStageIdentityPrecision(info, spec.StagedIdentity)
+		if !javaMicros {
+			continue
+		}
+		stamp := q.androidStagePreflightStamp(*spec, info)
+		f, err := os.Open(spec.Local)
+		if err != nil {
+			return err
+		}
+		opened, err := f.Stat()
+		if stamp == "" || err != nil || q.androidStagePreflightStamp(*spec, opened) != stamp {
+			f.Close()
+			return fs.ErrInvalid
+		}
+		_, verified := q.androidStageDigest(ctx, t, f, opened)
+		after, err := f.Stat()
+		f.Close()
+		pathInfo, pathErr := os.Lstat(spec.Local)
+		if !verified || err != nil || pathErr != nil ||
+			q.androidStagePreflightStamp(*spec, after) != stamp ||
+			q.androidStagePreflightStamp(*spec, pathInfo) != stamp {
+			return fs.ErrInvalid
+		}
+		spec.androidStagePreflight = stamp
+	}
+	return nil
+}
+
+func (q *transferQueue) acceptAndroidStage(t *transfer, info fs.FileInfo) bool {
+	if !q.verifyAndroidStage(t, info) {
+		return false
+	}
+	_, javaMicros := androidStageIdentityPrecision(info, t.StagedIdentity)
+	return !javaMicros || t.androidStagePreflight != "" &&
+		q.androidStagePreflightStamp(t.transferSpec, info) == t.androidStagePreflight
+}
+
 func (q *transferQueue) verifyAndroidStage(t *transfer, info fs.FileInfo) bool {
 	root, err := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(q.file)))
 	if err != nil {
@@ -47,7 +135,7 @@ func (q *transferQueue) verifyAndroidStage(t *transfer, info fs.FileInfo) bool {
 			return false
 		}
 	}
-	return lowerHexToken(q.owner, 32) && info.Size() == t.Size && androidStageIdentity(info) == t.StagedIdentity
+	return lowerHexToken(q.owner, 32) && info.Size() == t.Size && androidStageIdentityMatches(info, t.StagedIdentity)
 }
 
 // Both local digests represent the same bytes from the upload descriptor;

@@ -47,6 +47,10 @@ final class RecoverableUploads {
 
     interface StableIdentity {
         String read(Path local, BasicFileAttributes attrs) throws IOException;
+
+        default boolean matches(Path local, BasicFileAttributes attrs, String expected) throws IOException {
+            return expected.equals(read(local, attrs));
+        }
     }
 
     interface SpaceProbe { long available(Path base) throws IOException; }
@@ -496,7 +500,7 @@ final class RecoverableUploads {
                 BasicFileAttributes attrs = Files.readAttributes(local, BasicFileAttributes.class, NOFOLLOW_LINKS);
                 if (!attrs.isRegularFile() || attrs.size() != size ||
                     (originalIdentity != null && !originalIdentity.equals(copyIdentity(attrs))) ||
-                    (stagedIdentity != null && !stagedIdentity.equals(stableIdentity.read(local, attrs))))
+                    (stagedIdentity != null && !stableIdentity.matches(local, attrs, stagedIdentity)))
                     throw new IOException("Private file changed");
                 if (!Files.notExists(slot.resolve(RELEASE_ACK), NOFOLLOW_LINKS) ||
                     (key == null && !Files.notExists(slot.resolve(RELEASED), NOFOLLOW_LINKS)))

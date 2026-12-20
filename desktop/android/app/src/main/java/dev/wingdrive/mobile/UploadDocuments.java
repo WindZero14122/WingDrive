@@ -3,6 +3,7 @@ package dev.wingdrive.mobile;
 import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.StatFs;
 import android.provider.OpenableColumns;
 import android.system.Os;
@@ -164,13 +165,26 @@ final class UploadDocuments {
         // also needs a matching mount table entry, which is not needed here.
         return new RecoverableUploads(activity.getNoBackupFilesDir().toPath(), UploadDocuments::syncDirectory,
             RecoverableUploads.MAX_BYTES, BasicFileAttributes::fileKey,
-            directory -> new StatFs(directory.toString()).getAvailableBytes(), UploadDocuments::stagedIdentity);
+            directory -> new StatFs(directory.toString()).getAvailableBytes(), UPLOAD_STAGE_IDENTITY);
     }
 
-    private static String stagedIdentity(Path local, BasicFileAttributes attrs) throws IOException {
+
+    private static final RecoverableUploads.StableIdentity UPLOAD_STAGE_IDENTITY =
+        new RecoverableUploads.StableIdentity() {
+            @Override
+            public String read(Path local, BasicFileAttributes attrs) throws IOException {
+                return stagedIdentities(local, attrs)[0];
+            }
+
+            @Override
+            public boolean matches(Path local, BasicFileAttributes attrs, String expected) throws IOException {
+                String[] current = stagedIdentities(local, attrs);
+                return expected.equals(current[0]) || expected.equals(current[1]);
+            }
+        };
+
+    private static String[] stagedIdentities(Path local, BasicFileAttributes attrs) throws IOException {
         try {
-            // Public StructStat nanos fields require API 27. NIO supplies
-            // the mtime nanos on our API 26 minimum.
             var one = Os.lstat(local.toString());
             var instant = attrs.lastModifiedTime().toInstant();
             var two = Os.lstat(local.toString());
@@ -180,8 +194,22 @@ final class UploadDocuments {
                 one.st_size != two.st_size || one.st_mtime != instant.getEpochSecond() ||
                 one.st_mtime != two.st_mtime || one.st_ctime != two.st_ctime)
                 throw new IOException("Private file changed");
-            return RecoverableUploads.stageIdentity(one.st_dev, one.st_ino, one.st_size,
-                instant.getEpochSecond(), instant.getNano(), one.st_ctime);
+            // Native nanosecond timestamps are public on API 27+. Java NIO can
+            // truncate mtime to microseconds; old records keep their identity.
+            int nanos = instant.getNano();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                long nativeNanos = one.st_mtim.tv_nsec;
+                if (nativeNanos < 0 || nativeNanos >= 1_000_000_000L ||
+                    one.st_mtim.tv_sec != two.st_mtim.tv_sec || nativeNanos != two.st_mtim.tv_nsec ||
+                    (nanos != nativeNanos && nanos != nativeNanos / 1000 * 1000))
+                    throw new IOException("Private file changed");
+                nanos = (int)nativeNanos;
+            }
+            String exact = RecoverableUploads.stageIdentity(one.st_dev, one.st_ino, one.st_size,
+                instant.getEpochSecond(), nanos, one.st_ctime);
+            String legacy = RecoverableUploads.stageIdentity(one.st_dev, one.st_ino, one.st_size,
+                instant.getEpochSecond(), nanos / 1000 * 1000, one.st_ctime);
+            return new String[] { exact, legacy };
         } catch (android.system.ErrnoException e) {
             throw new IOException("Cannot attest private upload file");
         }
