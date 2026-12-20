@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"time"
 
@@ -113,6 +114,12 @@ func (f *familyAPI) familyBatch() batchTaskClient {
 
 func (b batchTaskClient) create(ctx context.Context, kind string, params url.Values) (string, error) {
 	var created batchTaskResponse
+	if pkg.IsCheckedTransfer(ctx) {
+		if err := b.invoker.PostScopedOnce(ctx, b.scope, "/batch/createBatchTask.action", params, &created); err != nil || created.TaskID == "" {
+			return "", pkg.ErrTransferUncertain
+		}
+		return created.TaskID, nil
+	}
 	if err := b.invoker.PostScopedContext(ctx, b.scope, "/batch/createBatchTask.action", nil, params, &created); err != nil {
 		return "", err
 	}
@@ -122,7 +129,14 @@ func (b batchTaskClient) create(ctx context.Context, kind string, params url.Val
 	return created.TaskID, nil
 }
 
-func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) error {
+func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) (err error) {
+	if pkg.IsCheckedTransfer(ctx) {
+		defer func() {
+			if err != nil && !errors.Is(err, fs.ErrExist) {
+				err = pkg.ErrTransferUncertain
+			}
+		}()
+	}
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		var query url.Values
@@ -131,12 +145,27 @@ func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) error {
 		}
 		params := url.Values{"taskId": {taskID}, "type": {kind}}
 		var response batchTaskResponse
-		if err := b.invoker.PostScopedContext(ctx, b.scope, "/batch/checkBatchTask.action", query, params, &response); err != nil {
+		var checkedPayload json.RawMessage
+		var result any = &response
+		checked := pkg.IsCheckedTransfer(ctx)
+		poll := b.invoker.PostScopedContext
+		if checked {
+			result = &checkedPayload
+			poll = b.invoker.PostScopedReadNoRedirect
+		}
+		if err := poll(ctx, b.scope, "/batch/checkBatchTask.action", query, params, result); err != nil {
 			return err
+		}
+		if checked && (json.Unmarshal(checkedPayload, &response) != nil ||
+			!checkedTaskIdentity(checkedPayload, taskID) || response.ResCode != 0) {
+			return pkg.ErrTransferUncertain
 		}
 		observeTask(ctx, response)
 		switch {
 		case response.TaskStatus == taskConflict:
+			if pkg.IsCheckedTransfer(ctx) {
+				return fs.ErrExist
+			}
 			if b.conflict == ConflictError {
 				return fmt.Errorf("目标目录存在同名文件: 成功 %d, 失败 %d, 跳过 %d", response.SucceededCount, response.FailedCount, response.SkipCount)
 			}
@@ -144,6 +173,12 @@ func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) error {
 				return err
 			}
 		case response.TaskStatus == taskDone:
+			if checked {
+				if !checkedSingleReceipt(checkedPayload) {
+					return pkg.ErrTransferUncertain
+				}
+				return nil
+			}
 			if b.conflict == ConflictSkip {
 				// dealWay=1 reports skipped entries as success on the server
 				// (successedCount=0, skipCount=1, taskStatus=4).
@@ -161,6 +196,40 @@ func (b batchTaskClient) wait(ctx context.Context, kind, taskID string) error {
 		}
 	}
 	return fmt.Errorf("批处理任务超时: %s", taskID)
+}
+
+func checkedTaskIdentity(data json.RawMessage, taskID string) bool {
+	var value struct {
+		TaskID json.RawMessage `json:"taskId"`
+	}
+	if json.Unmarshal(data, &value) != nil {
+		return false
+	}
+	if len(value.TaskID) == 0 {
+		return true
+	}
+	var echoed string
+	return json.Unmarshal(value.TaskID, &echoed) == nil && echoed == taskID
+}
+
+func checkedSingleReceipt(data json.RawMessage) bool {
+	var value struct {
+		Tasks   *int            `json:"subTaskCount"`
+		Success *int            `json:"successedCount"`
+		Failed  *int            `json:"failedCount"`
+		Skipped *int            `json:"skipCount"`
+		FileIDs json.RawMessage `json:"successedFileIdList"`
+	}
+	if json.Unmarshal(data, &value) != nil ||
+		value.Tasks == nil || *value.Tasks != 1 || value.Success == nil || *value.Success != 1 ||
+		value.Failed == nil || *value.Failed != 0 || value.Skipped == nil || *value.Skipped != 0 {
+		return false
+	}
+	if len(value.FileIDs) == 0 {
+		return true
+	}
+	var ids []json.Number
+	return json.Unmarshal(value.FileIDs, &ids) == nil && len(ids) == 1 && ids[0] != ""
 }
 
 type conflictInfoResp struct {

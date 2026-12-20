@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,8 +13,30 @@ import (
 )
 
 func (c *Client) space(ctx context.Context) (space pkg.Space, err error) {
-	err = c.invoker.GetContext(ctx, "/getUserInfo.action", nil, &space)
-	return
+	var response spaceFields
+	err = c.invoker.GetContext(ctx, "/getUserInfo.action", nil, &response)
+	return response.space(), err
+}
+
+// Keep legacy numeric fields while distinguishing absence from a reported zero.
+type spaceFields struct {
+	Nickname  string          `json:"nickname"`
+	Available json.RawMessage `json:"available"`
+	Capacity  json.RawMessage `json:"capacity"`
+}
+
+func (fields spaceFields) space() pkg.Space {
+	decode := func(raw json.RawMessage) (uint64, bool) {
+		var n *uint64
+		if json.Unmarshal(raw, &n) != nil || n == nil {
+			return 0, false
+		}
+		return *n, true
+	}
+	available, availableKnown := decode(fields.Available)
+	capacity, capacityKnown := decode(fields.Capacity)
+	return pkg.Space{Nickname: fields.Nickname, Available: available, Capacity: capacity,
+		AvailableKnown: availableKnown, CapacityKnown: capacityKnown}
 }
 
 type result struct {

@@ -23,7 +23,7 @@ func (f *familyAPI) Space(ctx context.Context) (pkg.Space, error) {
 		return pkg.Space{}, err
 	}
 	var response struct {
-		pkg.Space
+		spaceFields
 		MaxFileSize int64 `json:"maxFilesize"`
 	}
 	params := url.Values{"familyId": {f.id()}}
@@ -33,7 +33,7 @@ func (f *familyAPI) Space(ctx context.Context) (pkg.Space, error) {
 	f.mu.Lock()
 	f.maxFileSize = response.MaxFileSize
 	f.mu.Unlock()
-	return response.Space, nil
+	return response.spaceFields.space(), nil
 }
 
 func (f *familyAPI) List(ctx context.Context, parent pkg.Entry, fileType pkg.FileType) ([]pkg.Entry, error) {

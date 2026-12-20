@@ -19,25 +19,30 @@ import (
 )
 
 type request struct {
-	SourceOnly                      bool
-	PreviewIdentity                 string
-	Offset, Count                   int
-	ItemID, Action, StateFilter     string
-	Delta                           bool
-	Cursor                          string
-	TwoWay                          bool
-	scan                            context.Context
-	Page                            int
-	ConfirmPurge                    bool
-	Link, Password                  string
-	Days                            int
-	Limits                          limits
-	Tasks                           []transferSpec
-	ID                              string
-	Op, Family, Path, Local, Target string
-	TargetFamily                    *string
-	Selected                        []drive.Selection
-	Pins                            []location
+	Account, Key                      string
+	StagedIdentity, ContentSha256     string
+	Size                              int64
+	ProofID                           string
+	SourceOnly                        bool
+	PreviewIdentity                   string
+	Offset, Count                     int
+	ItemID, Action, StateFilter       string
+	Delta                             bool
+	Cursor                            string
+	TwoWay                            bool
+	scan                              context.Context
+	Page                              int
+	ConfirmPurge                      bool
+	Link, Password                    string
+	Days                              int
+	Limits                            limits
+	Tasks                             []transferSpec
+	ID                                string
+	Op, Family, Path, Local, Target   string
+	TargetFamily                      *string
+	ExpectedAccount, ExpectedTargetID string
+	Selected                          []drive.Selection
+	Pins                              []location
 }
 type item struct {
 	ID       string
@@ -181,6 +186,8 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 				message = "文件过大或格式不支持，请下载后打开"
 			case errors.Is(err, errPins):
 				message = "收藏未保存，请检查是否在其他窗口更改了登录状态或收藏，并重启客户端"
+			case errors.Is(err, drive.ErrTransferUncertain):
+				message = "未能确认操作结果。请刷新相关目录核对，不要直接重试。"
 			case errors.Is(err, drive.ErrChanged):
 				message = "文件已变化，请刷新后重新选择"
 			case errors.Is(err, fs.ErrInvalid):
@@ -221,10 +228,10 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 	if s.disk != nil && (r.Op == "logout" || r.Op == "switchAccount" || r.Op == "addAccount" || r.Op == "restore" || r.Op == "login") {
 		return nil, errMounted
 	}
-	if r.Op != "bulkSourcePreview" && r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
+	if !isAndroidCompletionRPC(r.Op) && r.Op != "bulkSourcePreview" && r.Op != "restoreItem" && r.Op != "purgeItem" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
 		s.bin = nil
 	}
-	if r.Op != "bulkSourcePreview" && r.Op != "saveShare" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
+	if !isAndroidCompletionRPC(r.Op) && r.Op != "bulkSourcePreview" && r.Op != "saveShare" && r.Op != "jobs" && r.Op != "bulkList" && r.Op != "bulkDetail" {
 		s.pendingShare = nil
 	}
 	timeout := 45 * time.Second
@@ -392,7 +399,7 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		}
 		return nil, openLocal(name, reveal)
 	case "backups", "addBackup", "scanBackup", "pauseBackup", "resumeBackup", "removeBackup", "reverseSync",
-		"jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "retryFailedUploads", "limits", "setLimits", "keepBoth", "skip", "replace", "bulkStart", "bulkSourceStart", "bulkList", "bulkDetail", "bulkPause", "bulkResume", "bulkItem", "bulkDiscard":
+		"androidUploadCompletionProof", "androidUploadCompletionAck", "jobs", "enqueue", "pause", "resume", "discard", "clearDone", "restart", "pauseAll", "resumeAll", "retryFailedUploads", "limits", "setLimits", "keepBoth", "skip", "replace", "bulkStart", "bulkSourceStart", "bulkList", "bulkDetail", "bulkPause", "bulkResume", "bulkItem", "bulkDiscard":
 		return s.transfers(parent, r)
 	}
 	if r.Op == "pins" {
@@ -441,6 +448,10 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 			return nil, s.client.SaveShare(ctx, *preview, r.Path)
 		}
 	}
+	if (r.Op == "directoryIdentity" || r.Op == "copyChecked" || r.Op == "moveChecked") &&
+		(r.ExpectedAccount == "" || r.ExpectedAccount != s.store.queueID) {
+		return nil, drive.ErrChanged
+	}
 	d := s.client.Personal()
 	if r.Family != "" {
 		var err error
@@ -450,6 +461,46 @@ func (s *session) run(parent context.Context, r request) (any, error) {
 		}
 	}
 	switch r.Op {
+	case "directoryIdentity", "copyChecked", "moveChecked":
+		if r.Op == "directoryIdentity" {
+			id, entries, err := d.ReadCheckedDirectory(ctx, r.Path)
+			if err != nil {
+				return nil, err
+			}
+			items := make([]item, 0, len(entries))
+			for _, entry := range entries {
+				if entry == nil {
+					return nil, fs.ErrInvalid
+				}
+				items = append(items, item{ID: entry.ID(), Name: entry.Name(), Dir: entry.IsDir()})
+			}
+			return struct {
+				Family, Path, ID string
+				Items            []item
+			}{r.Family, r.Path, id, items}, nil
+		}
+		if r.TargetFamily == nil || r.ExpectedTargetID == "" || len(r.Selected) != 1 {
+			return nil, fs.ErrInvalid
+		}
+		op := "copy"
+		if r.Op == "moveChecked" {
+			op = "move"
+		}
+		target := d
+		if *r.TargetFamily != r.Family {
+			if op == "move" || (r.Family != "" && *r.TargetFamily != "") {
+				return nil, fs.ErrInvalid
+			}
+			target = s.client.Personal()
+			if *r.TargetFamily != "" {
+				var err error
+				target, err = s.client.Family(ctx, *r.TargetFamily)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		return nil, d.ApplyCheckedTransfer(ctx, op, r.Path, r.Selected[0], target, r.Target, r.ExpectedTargetID)
 	case "space":
 		space, err := d.Space(ctx)
 		if r.Family != "" || !safeNickname(space.Nickname) {
