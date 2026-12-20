@@ -16,6 +16,7 @@ import (
 )
 
 type Invoker struct {
+	quiet   bool
 	url     string
 	http    *http.Client
 	conf    *Config
@@ -94,7 +95,7 @@ func (i *Invoker) DoWithResp(req *http.Request) (*http.Response, error) {
 	}
 	resp, err := i.http.Do(req)
 	val := os.Getenv("189_MODE")
-	if val == "1" {
+	if val == "1" && !i.quiet {
 		rdata, _ := httputil.DumpRequest(req, true)
 		fmt.Println(string(rdata))
 		data, _ := httputil.DumpResponse(resp, true)
@@ -218,4 +219,50 @@ func (i *Invoker) PostScopedContext(ctx context.Context, scope Scope, path strin
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req = WithScope(req, scope)
 	return i.Do(req, data, 3)
+}
+
+// PostScopedOnce never refreshes/reissues an ambiguous mutation or follows a
+// response redirect. Disable request body replay and do not dump the request.
+func (i *Invoker) PostScopedOnce(ctx context.Context, scope Scope, path string, params url.Values, data any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.url+path, strings.NewReader(params.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json;charset=UTF-8")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.GetBody = nil
+	req = WithScope(req, scope)
+	if i.prepare != nil {
+		if err := i.prepare(req); err != nil {
+			return err
+		}
+	}
+	client := *i.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("status code: %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(data); err != nil {
+		return err
+	}
+	if rsp, ok := data.(OkRsp); ok && !rsp.IsSuccess() {
+		return rsp
+	}
+	return nil
+}
+
+// PostScopedReadNoRedirect retains session refresh for a read-only POST to
+// the same configured endpoint but never follows 3xx to a different target.
+func (i *Invoker) PostScopedReadNoRedirect(ctx context.Context, scope Scope, path string, query, params url.Values, data any) error {
+	client := *i.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	local := *i
+	local.http = &client
+	local.quiet = true
+	return local.PostScopedContext(ctx, scope, path, query, params, data)
 }

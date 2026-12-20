@@ -107,11 +107,13 @@ class WingDriveFileRow extends StatelessWidget {
     required this.enabled,
     required this.onOpen,
     this.action,
+    this.onRename,
   });
   final String title, detail;
   final bool directory, enabled;
   final VoidCallback onOpen;
   final Widget? action;
+  final VoidCallback? onRename;
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
@@ -130,6 +132,7 @@ class WingDriveFileRow extends StatelessWidget {
       subtitle: Text(detail, maxLines: 2, overflow: TextOverflow.ellipsis),
       trailing: directory ? const Icon(Icons.chevron_right) : action,
       onTap: onOpen,
+      onLongPress: onRename,
     );
   }
 }

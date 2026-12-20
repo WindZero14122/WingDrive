@@ -1,0 +1,125 @@
+name: Android transfer checks
+
+'on':
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# These are source checks only, including for fork PRs. No signing,
+# credential-dependent integration tests, stored caches, packages, or release steps.
+jobs:
+  windows-core:
+    name: Windows shared Go core
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: 'off'
+      CGO_ENABLED: '0'
+      CLOUD189_INTEGRATION: '0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the official Go 1.26.12 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'go1.26.12.windows-amd64.zip'
+          Invoke-WebRequest https://go.dev/dl/go1.26.12.windows-amd64.zip -OutFile $archive
+          $sha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          # https://go.dev/dl/
+          if ($sha -cne '9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4') {
+            throw 'Go archive checksum mismatch'
+          }
+          $toolchain = Join-Path $env:RUNNER_TEMP 'wingdrive-go-1.26.12'
+          Expand-Archive -LiteralPath $archive -DestinationPath $toolchain
+          (Join-Path $toolchain 'go\bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Test and vet both shared Go modules (no integration build tag)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = & go version
+          if ($LASTEXITCODE -ne 0 -or $version -cne 'go version go1.26.12 windows/amd64') {
+            throw 'Unexpected Go toolchain'
+          }
+          foreach ($module in @('core', 'core/cloud189')) {
+            # Keep the full 500,000-row Windows regression on cold runners.
+            go -C $module test -mod=readonly -count=1 -timeout=30m ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go -C $module vet -mod=readonly ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  android-flutter:
+    name: Android Flutter source and widgets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+      DART_SUPPRESS_ANALYTICS: 'true'
+      PUB_HOSTED_URL: https://pub.dev
+      FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the official Flutter 3.47.5 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/flutter-linux-3.47.5.tar.xz"
+          sdk="$RUNNER_TEMP/wingdrive-flutter-3.47.5"
+          curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.47.5-stable.tar.xz \
+            -o "$archive"
+          # https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json
+          printf '%s  %s\n' '2132e990f236f8d22e7c6314b29a191a95b10d7cbcfec9b4e2e303d996652cbb' "$archive" | sha256sum --check
+          mkdir -p "$sdk"
+          tar -xJf "$archive" -C "$sdk"
+          "$sdk/flutter/bin/flutter" --version
+          printf '%s\n' "$sdk/flutter/bin" >> "$GITHUB_PATH"
+      - name: Lockfile, Flutter analysis, and Android widget tests
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub lib/mobile.dart
+          flutter test --no-pub test/mobile*_test.dart
+
+  android-java:
+    name: Android Java host checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Compile and run standalone JDK 17 journal and export checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/temurin-17.0.20.1-1.tar.gz"
+          jdk="$RUNNER_TEMP/wingdrive-jdk17"
+          work="$(mktemp -d "$RUNNER_TEMP/wingdrive-java.XXXXXX")"
+          curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' \
+            https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.20.1%2B1/OpenJDK17U-jdk_x64_linux_hotspot_17.0.20.1_1.tar.gz \
+            -o "$archive"
+          # https://github.com/adoptium/temurin17-binaries/releases/tag/jdk-17.0.20.1%2B1
+          printf '%s  %s\n' '3808d1d15e3ec6bd5b84057fb5d84c33d8a1536a258146bcea2e603fc726e08e' "$archive" | sha256sum --check
+          mkdir -p "$jdk" "$work/classes"
+          tar -xzf "$archive" --strip-components=1 -C "$jdk"
+          source=desktop/android/app/src/main/java/dev/wingdrive/mobile
+          checks=desktop/android/app/src/test/java/dev/wingdrive/mobile
+          "$jdk/bin/javac" --release 17 -encoding UTF-8 -d "$work/classes" \
+            "$source/DocumentSaveState.java" "$source/OwnedTransferFiles.java" "$source/RecoverableUploads.java" \
+            "$checks/DocumentsCheck.java" "$checks/RecoverableUploadsCheck.java"
+          "$jdk/bin/java" -cp "$work/classes" dev.wingdrive.mobile.DocumentsCheck "$work"
+          "$jdk/bin/java" -cp "$work/classes" dev.wingdrive.mobile.RecoverableUploadsCheck "$work"
