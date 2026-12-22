@@ -13,6 +13,8 @@ import 'package:wingdrive/main.dart';
 class Fake extends Core {
   int many = 0;
   Object scanResult = 0;
+  Map familySpace = {'capacity': 4096};
+  Map personalSpace = {'nickname': '小翼', 'capacity': 2048, 'available': 1024};
   final listed = <(String, String)>[];
   List<Map> rules = [];
   bool multiple = false, second = false;
@@ -43,10 +45,7 @@ class Fake extends Core {
     ops.add(op);
     if (op == 'updateInfo')
       return {'Version': '0.6.1+20', 'Enabled': true, 'Online': false};
-    if (op == 'space')
-      return family.isEmpty
-          ? {'nickname': '小翼', 'capacity': 2048, 'available': 1024}
-          : {'capacity': 4096};
+    if (op == 'space') return family.isEmpty ? personalSpace : familySpace;
     if (op == 'list') {
       listed.add((family, path));
       if (many > 0)
@@ -812,6 +811,52 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('最近访问'), findsNothing);
   });
+  for (final (caseName, familySpace, text) in <(String, Map, String)>[
+    ('2GiB', {'maxFileSize': 2 << 30}, '2 GiB'),
+    ('49GiB', {'maxFileSize': 49 << 30}, '49 GiB'),
+    ('exact bytes', {'maxFileSize': 2000000000}, '约 1.86 GiB（2000000000 字节）'),
+    ('missing', {}, '服务端未提供'),
+    ('null', {'maxFileSize': null}, '服务端未提供'),
+    ('zero', {'maxFileSize': 0}, '服务端未提供'),
+    ('negative', {'maxFileSize': -1}, '服务端未提供'),
+  ]) {
+    testWidgets('family file limit in account profile: $caseName', (t) async {
+      final narrow = caseName == '49GiB';
+      final fake = Fake()
+        ..familySpace = familySpace
+        ..personalSpace = {
+          'capacity': 2048,
+          'available': 1024,
+          'maxFileSize': 123,
+        };
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = Size(narrow ? 480 : 1100, 720);
+      addTearDown(t.view.reset);
+      await t.pumpWidget(
+        MaterialApp(
+          theme: narrow ? ThemeData.dark() : ThemeData.light(),
+          home: Drive(createCore: () => fake),
+        ),
+      );
+      await t.pumpAndSettle();
+      if (narrow) {
+        await t.tap(find.byType(DrawerButton));
+        await t.pumpAndSettle();
+      }
+      await t.tap(find.text('切换账号'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('账号资料'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+      await t.pump(const Duration(milliseconds: 500));
+      expect(find.text('单文件上传上限：$text').hitTestable(), findsOneWidget);
+      expect(find.textContaining('单文件上传上限'), findsOneWidget);
+      expect(find.text('已用 1.0 KB / 2.0 KB，剩余 1.0 KB'), findsOneWidget);
+      expect(fake.ops, isNot(contains('enqueue')));
+      expect(t.takeException(), isNull);
+    });
+  }
+
   testWidgets('profile shows masked account, nickname and full family quota', (
     t,
   ) async {
