@@ -24,16 +24,41 @@ func (f *familyAPI) Space(ctx context.Context) (pkg.Space, error) {
 	}
 	var response struct {
 		spaceFields
-		MaxFileSize int64 `json:"maxFilesize"`
+		MaxFileSize int64           `json:"maxFilesize"`
+		Code        json.RawMessage `json:"code"`
+		ErrorCode   json.RawMessage `json:"errorCode"`
+		ResCode     json.RawMessage `json:"res_code"`
 	}
 	params := url.Values{"familyId": {f.id()}}
 	if err := f.base.invoker.GetScopedContext(ctx, invoker.FamilyScope, "/family/file/getUserInfo.action", params, &response); err != nil {
-		return pkg.Space{}, err
+		return pkg.Space{}, stageFailure("读取家庭云上传限制", err)
+	}
+	// This endpoint can return an explicit rejection in an HTTP 200 envelope.
+	// Absence of a limit is not itself an error; never infer unlimited.
+	for _, raw := range []json.RawMessage{response.ErrorCode, response.ResCode, response.Code} {
+		if len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var code string
+		if json.Unmarshal(raw, &code) != nil {
+			var n json.Number
+			if json.Unmarshal(raw, &n) != nil {
+				return pkg.Space{}, newFailure("读取家庭云上传限制：云端响应格式无效", nil)
+			}
+			code = n.String()
+		}
+		if code != "" && code != "0" && code != "SUCCESS" {
+			return pkg.Space{}, providerFailure("读取家庭云上传限制", 200, code)
+		}
 	}
 	f.mu.Lock()
 	f.maxFileSize = response.MaxFileSize
 	f.mu.Unlock()
-	return response.spaceFields.space(), nil
+	space := response.spaceFields.space()
+	if response.MaxFileSize > 0 {
+		space.MaxFileSize = uint64(response.MaxFileSize)
+	}
+	return space, nil
 }
 
 func (f *familyAPI) List(ctx context.Context, parent pkg.Entry, fileType pkg.FileType) ([]pkg.Entry, error) {

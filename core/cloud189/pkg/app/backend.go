@@ -231,7 +231,11 @@ func makeTempSource(ctx context.Context, r io.Reader) (string, error) {
 		return "", err
 	}
 	path := tmp.Name()
-	_, copyErr := io.Copy(tmp, &contextReader{ctx: ctx, reader: r})
+	reader := &contextReader{ctx: ctx, reader: r}
+	_, copyErr := io.Copy(tmp, reader)
+	if reader.err != nil && copyErr != nil {
+		copyErr = sourceFailure(reader.err)
+	}
 	err = errors.Join(copyErr, tmp.Close())
 	if err != nil {
 		_ = os.Remove(path)
@@ -243,13 +247,18 @@ func makeTempSource(ctx context.Context, r io.Reader) (string, error) {
 type contextReader struct {
 	ctx    context.Context
 	reader io.Reader
+	err    error
 }
 
 func (r *contextReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.reader.Read(p)
+	n, err := r.reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
 }
 
 func (b *personalBackend) Put(ctx context.Context, parent drive.Entry, name string, r io.Reader, size int64, options drive.PutOptions) error {
@@ -293,16 +302,22 @@ func (b *familyBackend) CopyToPersonal(ctx context.Context, target drive.Entry, 
 
 func writeReader(ctx context.Context, writer appupload.Writer, parent drive.Entry, name string, r io.Reader, size int64, options drive.PutOptions) error {
 	finish := drive.TimeUploadStage(ctx, drive.UploadPrepare)
+	if preflight, ok := writer.(interface{ validateSize(int64) error }); ok && size >= 0 {
+		if err := preflight.validateSize(size); err != nil {
+			finish()
+			return err
+		}
+	}
 	path, err := makeTempSource(ctx, r)
 	if err != nil {
 		finish()
-		return err
+		return preparationFailure(err)
 	}
 	defer os.Remove(path)
 	source, err := appupload.NewFile(parent.ID(), path, name, options.Overwrite)
 	finish()
 	if err != nil {
-		return err
+		return preparationFailure(err)
 	}
 	if size >= 0 && source.Size() != size {
 		_ = source.Close()

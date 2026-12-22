@@ -151,6 +151,12 @@ func (f *FS) Usage(ctx context.Context, name string) (Usage, error) {
 }
 
 var ErrUploadUnconfirmed = fmt.Errorf("upload committed but cloud result could not be confirmed")
+
+type UploadTargetLookupError struct{ Cause error }
+
+func (e *UploadTargetLookupError) Error() string { return "upload target lookup failed" }
+func (e *UploadTargetLookupError) Unwrap() error { return e.Cause }
+
 var ErrUploadParentChanged = errors.New("upload destination parent changed")
 
 func (f *FS) Put(ctx context.Context, name string, r io.Reader, size int64, options PutOptions) (Entry, error) {
@@ -179,7 +185,7 @@ func (f *FS) putObserved(ctx context.Context, name string, r io.Reader, size int
 		if options.ParentID != "" && errors.Is(err, fs.ErrNotExist) {
 			return nil, ErrUploadParentChanged
 		}
-		return nil, err
+		return nil, &UploadTargetLookupError{err}
 	}
 	if check != nil && (!parent.IsDir() || parent.ID() == "") {
 		return nil, ErrUploadParentChanged
@@ -195,6 +201,9 @@ func (f *FS) putObserved(ctx context.Context, name string, r io.Reader, size int
 		return f.statContext(ctx, name)
 	}
 	existing, statErr := stat()
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		statErr = &UploadTargetLookupError{statErr}
+	}
 	if check != nil {
 		if err := check(parent, existing, statErr); err != nil {
 			return nil, err

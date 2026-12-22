@@ -42,7 +42,24 @@ type BadRsp interface {
 	IsError(string) bool
 }
 
+// RetryHTTPError preserves the original rejection and cancellation/refresh cause.
+type RetryHTTPError struct {
+	HTTPError
+	cause   error
+	refresh bool
+}
+
+func (e *RetryHTTPError) Unwrap() error       { return e.cause }
+func (e *RetryHTTPError) RefreshFailed() bool { return e.refresh }
+
+type HTTPError int
+
+func (e HTTPError) Error() string     { return fmt.Sprintf("status code: %d", int(e)) }
+func (e HTTPError) HTTPStatus() int   { return int(e) }
+func (r *strCodeRsp) HTTPStatus() int { return r.httpStatus }
+
 type strCodeRsp struct {
+	httpStatus int
 	StrCode    string `json:"code"`
 	StrMessage string `json:"msg"`
 	ResCode    string `json:"res_code"`

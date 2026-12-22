@@ -1,15 +1,31 @@
 part of 'main.dart';
 
+String _familyFileLimit(Object? raw) {
+  if (raw is! int || raw <= 0) return '服务端未提供';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
+  var scale = 1;
+  var index = 0;
+  while (index < units.length - 1 && raw ~/ scale >= 1024) {
+    scale *= 1024;
+    index++;
+  }
+  if (raw % scale == 0) return '${raw ~/ scale} ${units[index]}';
+  return '约 ${(raw / scale).toStringAsFixed(2)} ${units[index]}（$raw 字节）';
+}
+
 extension Accounts on _DriveState {
   Future<void> profile() async {
     final account = accounts.first;
     final usage = <String, (int, int)>{};
+    final familyLimits = <String, String>{};
     String nickname = '';
     for (final id in spaces.keys) {
       try {
         final data = await core!.call('space', family: id) as Map;
         if (!mounted) return;
         if (id.isEmpty) nickname = (data['nickname'] as String? ?? '').trim();
+        if (id.isNotEmpty)
+          familyLimits[id] = _familyFileLimit(data['maxFileSize']);
         final total = data['capacity'] as int? ?? 0;
         if (total <= 0) continue;
         final free = (data['available'] as int? ?? 0).clamp(0, total);
@@ -63,6 +79,10 @@ extension Accounts on _DriveState {
                   ),
                 ] else
                   const Text('容量暂不可用'),
+                if (s.key.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text('单文件上传上限：${familyLimits[s.key] ?? '暂时无法读取'}'),
+                ],
               ],
             ],
           ),

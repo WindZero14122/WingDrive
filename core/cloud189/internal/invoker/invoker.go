@@ -145,9 +145,9 @@ func (i *Invoker) DoBuilt(build func() (*http.Request, error), data any, retry i
 	case http.StatusBadRequest, http.StatusForbidden:
 		// A failed session refresh must not recursively refresh itself.
 		if req.URL.Path == "/getSessionForPC.action" {
-			return fmt.Errorf("session rejected: %d", resp.StatusCode)
+			return HTTPError(resp.StatusCode)
 		}
-		rsp := new(strCodeRsp)
+		rsp := &strCodeRsp{httpStatus: resp.StatusCode}
 		err := json.NewDecoder(resp.Body).Decode(rsp)
 		if err == nil && rsp.isBusinessErr() {
 			return rsp
@@ -156,16 +156,19 @@ func (i *Invoker) DoBuilt(build func() (*http.Request, error), data any, retry i
 		select {
 		case <-req.Context().Done():
 			timer.Stop()
-			return req.Context().Err()
+			return &RetryHTTPError{HTTPError(resp.StatusCode), req.Context().Err(), false}
 		case <-timer.C:
 		}
 		err = i.Refresh(req.Context())
 		if err != nil {
-			return err
+			return &RetryHTTPError{HTTPError(resp.StatusCode), err, true}
+		}
+		if retry == 1 {
+			return &RetryHTTPError{HTTPError(resp.StatusCode), os.ErrInvalid, false}
 		}
 		return i.DoBuilt(build, data, retry-1)
 	default:
-		return fmt.Errorf("status code: %d", resp.StatusCode)
+		return HTTPError(resp.StatusCode)
 	}
 }
 
