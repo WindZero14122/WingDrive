@@ -53,7 +53,7 @@ class _RecycleState extends State<_Recycle> {
       items = data['Items'];
       more = data['More'];
     } catch (e) {
-      error = e is String ? e : '无法读取回收站';
+      error = portalMessage(e, '无法读取回收站');
     }
     if (mounted) setState(() => busy = false);
   }
@@ -102,7 +102,7 @@ class _RecycleState extends State<_Recycle> {
       if (mounted)
         setState(() {
           busy = false;
-          error = ex is String ? ex : '未能确认操作结果，请刷新';
+          error = portalMessage(ex, '未能确认操作结果，请刷新');
         });
     }
   }
@@ -162,7 +162,15 @@ class _RecycleState extends State<_Recycle> {
                   ? Center(
                       child: Padding(
                         padding: const EdgeInsets.all(16),
-                        child: Text(error!),
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(error!),
+                              const _OfficialCloudFallback(),
+                            ],
+                          ),
+                        ),
                       ),
                     )
                   : items.isEmpty

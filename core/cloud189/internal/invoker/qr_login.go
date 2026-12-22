@@ -49,6 +49,9 @@ func (c *QrCodeReq) query(ctx context.Context, conf *appConf) qrCodeState {
 		return qrCodeState{Status: -1}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return qrCodeState{Status: -1}
+	}
 	var status qrCodeState
 
 	if json.NewDecoder(resp.Body).Decode(&status) != nil {
@@ -82,6 +85,10 @@ func (i *Invoker) QrLogin(ctx context.Context, link string, params url.Values, s
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return nil, errors.New("invalid QR response")
 	}
 	var qr QrCodeReq
 	qr.content = content

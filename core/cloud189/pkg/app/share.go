@@ -56,23 +56,53 @@ func (c *Client) HasPortal() bool { return c.web.client != nil }
 
 // Keep the independent web authorization in memory, scoped to this desktop login.
 func (c *Client) AuthorizePortal(ctx context.Context, show func(string)) error {
-	result, err := New("", "").invoker.QrLogin(ctx, portalURL+"/api/portal/loginUrl.action", url.Values{"redirectURL": {portalURL + "/main.action"}}, show)
-	if err != nil {
-		return ErrPortal
+	shown := false
+	result, err := New("", "").invoker.QrLogin(ctx, portalURL+"/api/portal/loginUrl.action", url.Values{"redirectURL": {portalURL + "/main.action"}}, func(code string) { shown = true; show(code) })
+	if ctx.Err() != nil || err != nil || result == nil {
+		return qrFailure(ctx, shown)
 	}
-	u, err := url.Parse(result.ToUrl)
+	return c.finishPortal(ctx, result.ToUrl, nil)
+}
+
+var (
+	ErrPortalQRInit    = errors.New("portal_qr_init")
+	ErrPortalQRPoll    = errors.New("portal_qr_poll")
+	ErrPortalCancelled = errors.New("portal_cancelled")
+	ErrPortalTimeout   = errors.New("portal_timeout")
+	ErrPortalRedirect  = errors.New("portal_redirect")
+	ErrPortalHTTP      = errors.New("portal_http")
+	ErrPortalProfile   = errors.New("portal_profile")
+)
+
+func qrFailure(ctx context.Context, shown bool) error {
+	switch ctx.Err() {
+	case context.Canceled:
+		return ErrPortalCancelled
+	case context.DeadlineExceeded:
+		return ErrPortalTimeout
+	}
+	if shown {
+		return ErrPortalQRPoll
+	}
+	return ErrPortalQRInit
+}
+
+func (c *Client) finishPortal(ctx context.Context, target string, tr http.RoundTripper) error {
+	u, err := url.Parse(target)
 	if err != nil || u.Scheme != "https" || u.Host != "cloud.189.cn" || u.User != nil {
-		return ErrPortal
+		return ErrPortalRedirect
 	}
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: tr, Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	p := portal{client}
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if err != nil {
-		return ErrPortal
+		return ErrPortalHTTP
 	}
-	login := &http.Client{Jar: jar, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+	blocked := false
+	login := &http.Client{Transport: tr, Jar: jar, CheckRedirect: func(next *http.Request, via []*http.Request) error {
 		if len(via) > 5 || next.URL.Scheme != "https" || next.URL.Host != "cloud.189.cn" || next.URL.User != nil {
+			blocked = true
 			return http.ErrUseLastResponse
 		}
 		next.Header.Del("Referer")
@@ -80,11 +110,17 @@ func (c *Client) AuthorizePortal(ctx context.Context, show func(string)) error {
 	}}
 	resp, err := login.Do(req)
 	if err != nil {
-		return ErrPortal
+		if ctx.Err() != nil {
+			return qrFailure(ctx, true)
+		}
+		return ErrPortalHTTP
 	}
 	resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return ErrPortal
+	if blocked {
+		return ErrPortalRedirect
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ErrPortalHTTP
 	}
 	return c.confirmPortalAccount(ctx, p)
 }
@@ -92,7 +128,10 @@ func (c *Client) AuthorizePortal(ctx context.Context, show func(string)) error {
 func (c *Client) confirmPortalAccount(ctx context.Context, p portal) error {
 	var user struct{ LoginName string }
 	if p.get(ctx, "user/getUserInfoForPortal", nil, &user) != nil {
-		return ErrPortal
+		if ctx.Err() != nil {
+			return qrFailure(ctx, true)
+		}
+		return ErrPortalProfile
 	}
 	if c.conf.Session == nil || !verifiablePortalLoginName(user.LoginName) ||
 		!verifiablePortalLoginName(c.conf.Session.LoginName) {
@@ -100,6 +139,9 @@ func (c *Client) confirmPortalAccount(ctx context.Context, p portal) error {
 	}
 	if user.LoginName != c.conf.Session.LoginName {
 		return ErrMismatch
+	}
+	if ctx.Err() != nil {
+		return qrFailure(ctx, true)
 	}
 	c.web = p
 	return nil
