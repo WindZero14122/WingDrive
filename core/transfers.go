@@ -621,6 +621,9 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 
 // Takes the selected account drive; tests use a read-only synthetic receipt backend.
 func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer, err error) {
+	if t.Upload && t.Family != "" && err != nil {
+		err = app.UploadCheckFailure(err, true)
+	}
 	var receiptID string
 	if err == nil && t.BackupID != "" && !(t.ReceiptPending && t.Upload && !t.TwoWay && t.BulkID == "") {
 		if identity, e := backupIdentity(t.BackupFolder); e != nil || identity != t.BackupIdentity {
@@ -767,6 +770,13 @@ func jobFailureMessage(t *transfer, err error) string {
 	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return "云端找不到目标文件或目录；本地文件未必缺失"
+	}
+	var lookup *drive.UploadTargetLookupError
+	if errors.As(err, &lookup) {
+		annotated := app.UploadCheckFailure(err, false)
+		if errors.As(annotated, &diagnosis) {
+			return diagnosis.Error()
+		}
 	}
 	return classifiedTransferMessage(err, "上传失败，无法确定原因")
 }

@@ -41,7 +41,33 @@ func preparationFailure(err error) error {
 	}
 	return newFailure("无法准备本地上传副本，请检查源文件读取权限、临时目录写入权限和磁盘空间", err)
 }
+
+// Only classify typed transport and provider failures at outer queue boundaries.
+func UploadCheckFailure(err error, family bool) error {
+	if err == nil {
+		return nil
+	}
+	var existing *UploadFailure
+	if errors.As(err, &existing) {
+		return err
+	}
+	var hs interface{ HTTPStatus() int }
+	var code interface{ Code() string }
+	var ne net.Error
+	if errors.As(err, &hs) || errors.As(err, &code) || errors.As(err, &ne) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		stage := "检查上传目标"
+		if family {
+			stage = "识别家庭云"
+		}
+		return stageFailure(stage, err)
+	}
+	return err
+}
 func stageFailure(stage string, err error) error {
+	var existing *UploadFailure
+	if errors.As(err, &existing) {
+		return err
+	}
 	var dns *net.DNSError
 	var op *net.OpError
 	var ne net.Error
@@ -56,7 +82,17 @@ func stageFailure(stage string, err error) error {
 		if errors.As(err, &code) {
 			c = code.Code()
 		}
-		return providerFailure(stage, sc, c)
+		msg := providerFailure(stage, sc, c).Error()
+		var refresh interface{ RefreshFailed() bool }
+		if errors.As(err, &refresh) && refresh.RefreshFailed() {
+			msg += "，刷新会话失败"
+		}
+		if errors.Is(err, context.Canceled) {
+			msg += "，操作已取消"
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			msg += "，等待超时"
+		}
+		return newFailure(msg, err)
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
