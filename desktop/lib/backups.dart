@@ -74,6 +74,7 @@ extension Backups on _DriveState {
           'Names': '不支持的名称',
           'Conflicts': '重名项',
           'Unreadable': '无法读取的项',
+          'SourceChanged': '入队前已变化、移走或锁定的项',
           'TooWide': '单层条目超过 65536 的目录',
           'TooDeep': '嵌套超过 128 层的目录',
           'Other': '其他不支持的项',
@@ -86,6 +87,8 @@ extension Backups on _DriveState {
       final text = [
         base,
         if (warnings.isNotEmpty) '已跳过：${warnings.join('、')}（未备份）',
+        if (details?['StampLimit'] == true)
+          '本规则的文件记录达到 8 MiB 安全上限，本轮未添加，请按子目录拆分备份规则',
         if (details?['Pending'] == true) '本轮未全部加入，将在后续扫描继续；队列已满时需先腾出空间',
       ].join('；');
       scanStatus[id] = '${TimeOfDay.now().format(context)}  $text';

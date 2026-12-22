@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,6 +20,8 @@ const backupSiblingLimit = 65536
 
 type backupScanReport struct {
 	Added, Links, Names, Conflicts, Unreadable, TooWide, TooDeep, Other int
+	SourceChanged                                                       int
+	StampLimit                                                          bool
 	Pending                                                             bool
 }
 type backupLeaf struct {
@@ -45,6 +49,57 @@ func backupSafeNames(names []string, r *backupScanReport) []string {
 	slices.Sort(safe)
 	return safe
 }
+
+// Reserve both the original source basename and the actual transfer destination:
+// Keep Both can change the latter while the original upload is still active.
+func backupReserved(items []*transfer) map[queueTarget]bool {
+	m := map[queueTarget]bool{}
+	for _, t := range items {
+		if t.finished() {
+			continue
+		}
+		m[t.destination()] = true
+		if t.Upload {
+			m[queueTarget{true, t.Family, t.Path, foldTarget(filepath.Base(t.Local))}] = true
+		}
+	}
+	return m
+}
+
+// A v1 rule and all successful file stamps occupy one encrypted DB row
+// (16 MiB limit). Reserve headroom for the AEAD and storage metadata, and
+// account for not-yet-finished uploads before any new rows are queued.
+var errBackupStampLimit = errors.New("backup stamp budget full")
+
+const backupStampRowBudget = 8 << 20
+
+func backupRowFits(b *backupRule, items []*transfer, specs []transferSpec, limit int) bool {
+	clone := *b
+	clone.Files = maps.Clone(b.Files)
+	if clone.Files == nil {
+		clone.Files = map[string][2]int64{}
+	}
+	charge := func(local string) bool {
+		rel, e := filepath.Rel(b.Local, local)
+		if e != nil || !filepath.IsLocal(rel) {
+			return false
+		}
+		clone.Files[rel] = [2]int64{math.MinInt64, math.MinInt64}
+		return true
+	}
+	for _, t := range items {
+		if t.BackupID == b.ID && t.Upload && !t.finished() && !charge(t.Local) {
+			return false
+		}
+	}
+	for _, s := range specs {
+		if !charge(s.Local) {
+			return false
+		}
+	}
+	raw, e := json.Marshal(clone)
+	return e == nil && len(raw)+64 <= limit
+}
 func backupStamp(info fs.FileInfo) [2]int64 {
 	n := info.Size()
 	if info.IsDir() {
@@ -63,13 +118,10 @@ func (q *transferQueue) scanBackupReport(ctx context.Context, id string) (r back
 		q.mu.Unlock()
 		return r, errBackupRule
 	}
+	after := b.scanAfter
+	before := false
 	stamps := maps.Clone(b.Files)
-	reserved := map[queueTarget]bool{}
-	for _, t := range q.items {
-		if !t.finished() {
-			reserved[t.destination()] = true
-		}
-	}
+	reserved := backupReserved(q.items)
 	q.mu.Unlock()
 	root, e := backupOpenRoot(b.Local, b.Identity)
 	if e != nil {
@@ -92,6 +144,10 @@ func (q *transferQueue) scanBackupReport(ctx context.Context, id string) (r back
 			return
 		}
 		if reserved[queueTarget{true, b.Family, remote, foldTarget(filepath.Base(s.Local))}] {
+			return
+		}
+		if after != "" && backupOrder(rel) <= after {
+			before = true
 			return
 		}
 		if len(batch) >= backupBatch {
@@ -179,20 +235,42 @@ func (q *transferQueue) scanBackupReport(ctx context.Context, id string) (r back
 	if e = walk(root, ".", b.Path, b.Identity, 0); e != nil {
 		return r, e
 	}
+	hitBatch := r.Pending
+	result, err := q.commitBackupBatch(ctx, b, root, batch, r)
+	if err == nil && !result.StampLimit {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if q.rule(id) == b && b.scanAfter == after {
+			if hitBatch && len(batch) > 0 && (result.SourceChanged > 0 || result.Links > 0 || after != "") {
+				rel, _ := filepath.Rel(b.Local, batch[len(batch)-1].spec.Local)
+				b.scanAfter = backupOrder(rel)
+			} else if !hitBatch {
+				b.scanAfter = ""
+				if before {
+					result.Pending = true
+				}
+			}
+		}
+	}
+	return result, err
+}
+func backupOrder(rel string) string { return strings.ReplaceAll(filepath.ToSlash(rel), "/", "\x00") }
+func (q *transferQueue) commitBackupBatch(ctx context.Context, b *backupRule, root *os.File, batch []backupLeaf, r backupScanReport) (backupScanReport, error) {
+	id := b.ID
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.rule(id) != b {
 		return r, errBackupRule
 	}
-	if e = ctx.Err(); e != nil {
+	if e := ctx.Err(); e != nil {
 		return r, e
 	}
-	clear(reserved)
-	for _, t := range q.items {
-		if !t.finished() {
-			reserved[t.destination()] = true
-		}
+	check, e := backupOpenRoot(b.Local, b.Identity)
+	if e != nil {
+		return r, errBackupRoot
 	}
+	defer check.Close()
+	reserved := backupReserved(q.items)
 	var specs []transferSpec
 	for _, leaf := range batch {
 		s := leaf.spec
@@ -206,6 +284,29 @@ func (q *transferQueue) scanBackupReport(ctx context.Context, id string) (r back
 		if reserved[queueTarget{true, b.Family, s.Path, foldTarget(filepath.Base(s.Local))}] {
 			continue
 		}
+		// The rule root remains pinned separately. A descendant moving,
+		// locking or becoming a link is a leaf failure, not a rule failure.
+		f, key := root, b.Identity
+		if rel != "." {
+			f, key, e = backupOpenAt(root, rel, true)
+			if e != nil {
+				if errors.Is(e, errBackupLink) {
+					r.Links++
+				} else {
+					r.SourceChanged++
+				}
+				continue
+			}
+		}
+		info, statErr := f.Stat()
+		if rel != "." {
+			f.Close()
+		}
+		if statErr != nil || key != s.backupSourceID || info.IsDir() != s.Dir || (!s.Dir && !info.Mode().IsRegular()) || backupStamp(info) != leaf.stamp {
+			r.SourceChanged++
+			continue
+		}
+		s.backupSourceInfo = info
 		specs = append(specs, s)
 	}
 	if len(specs) == 0 {
@@ -233,6 +334,12 @@ func (q *transferQueue) scanBackupReport(ctx context.Context, id string) (r back
 	}
 	if n == 0 {
 		q.items = old
+		return r, nil
+	}
+	if !backupRowFits(b, q.items, specs[:n], backupStampRowBudget) {
+		q.items = old
+		r.StampLimit = true
+		r.Pending = false
 		return r, nil
 	}
 	if e = q.enqueueFor(specs[:n], id); e != nil {

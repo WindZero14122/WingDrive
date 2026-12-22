@@ -27,6 +27,7 @@ var errLocalUploadMissing = errors.New("local upload source missing")
 type transferSpec struct {
 	backupSourceID          string
 	backupSourceStamp       [2]int64
+	backupSourceInfo        fs.FileInfo
 	androidStagePreflight   string // derived locally; never serialized
 	StagedIdentity          string `json:",omitempty"`
 	StagedContentSha256     string `json:",omitempty"`
@@ -367,7 +368,11 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 		if t.Upload {
 			var info fs.FileInfo
 			var err error
-			if backup != "" && !t.TwoWay {
+			if backup != "" && !t.TwoWay && spec.backupSourceInfo != nil {
+				info = spec.backupSourceInfo
+				t.BackupSourceID = spec.backupSourceID
+				t.backupSourceInfo = nil
+			} else if backup != "" && !t.TwoWay {
 				t.BackupSourceID = spec.backupSourceID
 				f, key, e := backupSource(t)
 				if e != nil {
@@ -615,6 +620,15 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 			err = errBackupRoot
 		}
 	}
+	// Old queues did not reserve stamp space before accepting work. Do not
+	// grow a nearly-full legacy rule past the encrypted database row limit.
+	if err == nil && t.Upload && t.BackupID != "" && !t.TwoWay && t.BackupSourceID == "" {
+		q.mu.Lock()
+		if b := q.rule(t.BackupID); b != nil && !backupRowFits(b, q.items, []transferSpec{t.transferSpec}, backupStampRowBudget) {
+			err = errBackupStampLimit
+		}
+		q.mu.Unlock()
+	}
 	// A possible remote commit is always reconciled read-only, even if the
 	// source no longer exists. In particular, it may not recreate directories.
 	if err == nil && t.BulkCommit != "" {
@@ -745,6 +759,10 @@ func transferMessage(err error) string {
 		return "上传结果尚无法确认；重试只核对云端，不会重传。"
 	case errors.Is(err, drive.ErrUploadParentChanged):
 		return "云端目标目录已变化，未提交上传。请重新选择目标目录。"
+	case errors.Is(err, errBackupStampLimit):
+		return "本规则的文件记录已达安全上限；请按子目录拆分规则"
+	case errors.Is(err, errBackupLink):
+		return "备份源已变为链接，未上传"
 	case errors.Is(err, errBackupRoot):
 		return "备份源目录已变化，未上传"
 	case errors.Is(err, errUnsafeTree):

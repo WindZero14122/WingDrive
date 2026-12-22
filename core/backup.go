@@ -20,7 +20,8 @@ type backupView struct {
 	Paused                  bool
 }
 type backupRule struct {
-	Common map[string]string `json:",omitempty"`
+	scanAfter string            // transient fairness cursor for concurrently changing leaves
+	Common    map[string]string `json:",omitempty"`
 	backupView
 	Identity string
 	Files    map[string][2]int64
