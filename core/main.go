@@ -210,7 +210,9 @@ func serve(in io.Reader, run func(context.Context, request) (any, error), emit f
 			case r.Op == "login" || r.Op == "addAccount":
 				message = "二维码已失效或登录服务不可用，请刷新"
 			}
-			if r.Op == "enqueue" && errors.Is(err, errFull) {
+			if code, msg := portalDiagnostic(r.Op, err); code != "" {
+				emit(map[string]string{"error": msg, "errorCode": code})
+			} else if r.Op == "enqueue" && errors.Is(err, errFull) {
 				emit(map[string]string{"error": message, "errorCode": "queue_capacity"})
 			} else if errors.Is(err, errBulkSourcePreviewStale) {
 				emit(map[string]string{"error": message, "errorCode": "bulk_source_preview_stale"})

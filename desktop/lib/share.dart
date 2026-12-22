@@ -134,14 +134,11 @@ extension Sharing on _DriveState {
     );
     if (proceed != true || !mounted || !await authorizeWeb() || !mounted)
       return;
-    final names =
-        (await core!.call(
-                  'inspectShare',
-                  path: path,
-                  options: {'link': url, 'password': password},
-                )
-                as List)
-            .cast<String>();
+    final names = (await core!.call(
+      'inspectShare',
+      path: path,
+      options: {'link': url, 'password': password},
+    ) as List).cast<String>();
     if (!mounted) return;
     final ok = await showDialog<bool>(
       context: context,
@@ -172,6 +169,42 @@ extension Sharing on _DriveState {
     await load('', path);
     if (mounted) notice('已转存 ${names.length} 项');
   }
+}
+
+String portalMessage(Object error, String fallback) => error is CoreCommandError
+    ? error.message
+    : error is String
+    ? error
+    : fallback;
+
+class _OfficialCloudFallback extends StatefulWidget {
+  const _OfficialCloudFallback();
+  @override
+  State<_OfficialCloudFallback> createState() => _OfficialCloudFallbackState();
+}
+
+class _OfficialCloudFallbackState extends State<_OfficialCloudFallback> {
+  bool failed = false;
+  Future<void> open() async {
+    bool ok = false;
+    try {
+      ok =
+          await const MethodChannel('wingdrive/integration')
+              .invokeMethod<bool>('openOfficialCloud') ==
+          true;
+    } catch (_) {}
+    if (mounted) setState(() => failed = !ok);
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      const Text('也可在天翼云盘官网进入个人云回收站。浏览器登录不会授权 WingDrive。'),
+      TextButton(onPressed: open, child: const Text('打开天翼云盘官网')),
+      if (failed) const SelectableText('未能打开浏览器，请访问 https://cloud.189.cn/'),
+    ],
+  );
 }
 
 class _ScanLogin extends StatefulWidget {
@@ -210,7 +243,9 @@ class _ScanLoginState extends State<_ScanLogin> {
         Navigator.pop(context, false);
         return;
       }
-      setState(() => message = e is String ? e : '网页授权失败');
+      setState(
+        () => message = portalMessage(e, widget.add ? '添加账号失败' : '网页授权失败'),
+      );
     }
   }
 
@@ -235,9 +270,10 @@ class _ScanLoginState extends State<_ScanLogin> {
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (message != null)
-            Text(message!)
-          else ...[
+          if (message != null) ...[
+            Text(message!),
+            if (!widget.add) const _OfficialCloudFallback(),
+          ] else ...[
             Text(
               widget.add
                   ? '使用天翼云盘 App 扫码，确认后切换到该账号。'
