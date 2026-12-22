@@ -147,7 +147,7 @@ func (i *Invoker) DoBuilt(build func() (*http.Request, error), data any, retry i
 		if req.URL.Path == "/getSessionForPC.action" {
 			return fmt.Errorf("session rejected: %d", resp.StatusCode)
 		}
-		rsp := new(strCodeRsp)
+		rsp := &strCodeRsp{httpStatus: resp.StatusCode}
 		err := json.NewDecoder(resp.Body).Decode(rsp)
 		if err == nil && rsp.isBusinessErr() {
 			return rsp
@@ -165,7 +165,7 @@ func (i *Invoker) DoBuilt(build func() (*http.Request, error), data any, retry i
 		}
 		return i.DoBuilt(build, data, retry-1)
 	default:
-		return fmt.Errorf("status code: %d", resp.StatusCode)
+		return HTTPError(resp.StatusCode)
 	}
 }
 

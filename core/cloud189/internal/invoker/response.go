@@ -42,7 +42,14 @@ type BadRsp interface {
 	IsError(string) bool
 }
 
+type HTTPError int
+
+func (e HTTPError) Error() string     { return fmt.Sprintf("status code: %d", int(e)) }
+func (e HTTPError) HTTPStatus() int   { return int(e) }
+func (r *strCodeRsp) HTTPStatus() int { return r.httpStatus }
+
 type strCodeRsp struct {
+	httpStatus int
 	StrCode    string `json:"code"`
 	StrMessage string `json:"msg"`
 	ResCode    string `json:"res_code"`

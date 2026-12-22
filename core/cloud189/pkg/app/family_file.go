@@ -33,7 +33,11 @@ func (f *familyAPI) Space(ctx context.Context) (pkg.Space, error) {
 	f.mu.Lock()
 	f.maxFileSize = response.MaxFileSize
 	f.mu.Unlock()
-	return response.spaceFields.space(), nil
+	space := response.spaceFields.space()
+	if response.MaxFileSize > 0 {
+		space.MaxFileSize = uint64(response.MaxFileSize)
+	}
+	return space, nil
 }
 
 func (f *familyAPI) List(ctx context.Context, parent pkg.Entry, fileType pkg.FileType) ([]pkg.Entry, error) {

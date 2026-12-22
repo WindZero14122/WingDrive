@@ -41,11 +41,12 @@ var familyUpload = uploadProfile{
 }
 
 type uploader struct {
-	api       *Client
-	family    *familyAPI
-	profile   uploadProfile
-	uploadURL string
-	ctx       context.Context
+	api          *Client
+	family       *familyAPI
+	profile      uploadProfile
+	limitChecked bool
+	uploadURL    string
+	ctx          context.Context
 }
 
 type UploadCheckpoint struct {
@@ -106,10 +107,10 @@ func (u *uploader) Write(source pkg.Source) error {
 	}
 	if u.profile.scope == invoker.PersonalScope {
 		if err := u.api.invoker.GetContext(u.ctx, "/keepUserSession.action", nil, new(any)); err != nil && !errors.Is(err, io.EOF) {
-			return err
+			return stageFailure("检查个人云会话", err)
 		}
 	}
-	if err := u.validate(source); err != nil {
+	if err := u.validateSize(source.Size()); err != nil {
 		return err
 	}
 	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
@@ -148,26 +149,27 @@ func (u *uploader) Write(source pkg.Source) error {
 	return u.commitUpload(source, session.UploadFileId, true)
 }
 
-func (u *uploader) validate(source pkg.Source) error {
+func (u *uploader) validateSize(size int64) error {
 	if u.family == nil {
 		return nil
 	}
 	if err := u.family.ensure(u.ctx); err != nil {
-		return err
+		return stageFailure("识别家庭云", err)
 	}
 	u.family.mu.RLock()
 	maxFileSize := u.family.maxFileSize
 	u.family.mu.RUnlock()
-	if maxFileSize == 0 {
+	if maxFileSize == 0 && !u.limitChecked {
 		if _, err := u.family.Space(u.ctx); err != nil {
-			return err
+			return stageFailure("读取家庭云上传限制", err)
 		}
+		u.limitChecked = true
 		u.family.mu.RLock()
 		maxFileSize = u.family.maxFileSize
 		u.family.mu.RUnlock()
 	}
-	if maxFileSize > 0 && source.Size() > maxFileSize {
-		return fmt.Errorf("文件大小 %d 超过家庭云单文件上限 %d", source.Size(), maxFileSize)
+	if maxFileSize > 0 && size > maxFileSize {
+		return uploadLimit(size, maxFileSize)
 	}
 	return nil
 }
@@ -199,6 +201,16 @@ func (u *uploader) encrypt(params url.Values) (string, error) {
 	return hex.EncodeToString(data), nil
 }
 
+func uploadStage(endpoint string) string {
+	switch {
+	case strings.HasSuffix(endpoint, "/initMultiUpload"):
+		return "初始化上传"
+	case strings.HasSuffix(endpoint, "/getMultiUploadUrls"):
+		return "获取分片地址"
+	default:
+		return "提交上传"
+	}
+}
 func (u *uploader) request(method, endpoint string, params url.Values, result any) error {
 	_, hasIntent := u.ctx.Value(commitIntentKey{}).(func(string) error)
 	commitOnce := hasIntent && endpoint == u.endpoint("commitMultiUploadFile")
@@ -238,12 +250,12 @@ func (u *uploader) request(method, endpoint string, params url.Values, result an
 		attempts = 1
 	}
 	if err := u.api.invoker.DoBuilt(build, result, attempts); err != nil {
-		return err
+		return stageFailure(uploadStage(endpoint), err)
 	}
 	if response, ok := result.(interface{ GetCode() string }); ok {
 		code := response.GetCode()
 		if code != "" && code != "SUCCESS" {
-			return fmt.Errorf("upload error: %s", code)
+			return providerFailure(uploadStage(endpoint), 0, code)
 		}
 	}
 	return nil
@@ -287,7 +299,7 @@ func (u *uploader) initUpload(source pkg.Source) (*uploadInfo, error) {
 		finishHash()
 		if sourceWithError, ok := source.(pkg.ErrorSource); ok {
 			if err := sourceWithError.Err(); err != nil {
-				return nil, fmt.Errorf("read upload source: %w", err)
+				return nil, sourceFailure(err)
 			}
 		}
 	}
@@ -299,7 +311,7 @@ func (u *uploader) initUpload(source pkg.Source) (*uploadInfo, error) {
 		return nil, err
 	}
 	if response.Data.UploadFileId == "" {
-		return nil, errors.New("error get upload fileid")
+		return nil, newFailure("初始化上传：云端响应缺少上传标识", nil)
 	}
 	return &response.Data, nil
 }
@@ -336,7 +348,7 @@ func (u *uploader) uploadParts(source pkg.Source, uploadID string) error {
 		}
 		if sourceWithError, ok := source.(pkg.ErrorSource); ok {
 			if err := sourceWithError.Err(); err != nil {
-				return fmt.Errorf("read upload source: %w", err)
+				return sourceFailure(err)
 			}
 		}
 		finishTarget := drive.TimeUploadStage(u.ctx, drive.UploadTarget)
@@ -373,7 +385,7 @@ func (u *uploader) getUploadTarget(uploadID, partInfo string) (uploadTarget, err
 	partNumber := strings.SplitN(partInfo, "-", 2)[0]
 	target, ok := response.Data["partNumber_"+partNumber]
 	if !ok || target.RequestURL == "" {
-		return uploadTarget{}, fmt.Errorf("服务端未返回分片 %s 的上传地址", partNumber)
+		return uploadTarget{}, newFailure("获取分片地址：云端响应缺少上传地址", nil)
 	}
 	return target, nil
 }
@@ -385,23 +397,22 @@ func (u *uploader) putPart(part pkg.Part, target uploadTarget) error {
 	}
 	req, err := http.NewRequestWithContext(u.ctx, http.MethodPut, target.RequestURL, body)
 	if err != nil {
-		return err
+		return newFailure("上传分片：云端地址无效", nil)
 	}
 	for _, header := range strings.Split(target.RequestHeader, "&") {
 		key, value, ok := strings.Cut(header, "=")
 		if !ok || key == "" {
-			return fmt.Errorf("invalid upload header %q", header)
+			return newFailure("上传分片：云端返回的上传请求头无效", nil)
 		}
 		req.Header.Set(key, value)
 	}
 	resp, err := u.api.invoker.Send(req)
 	if err != nil {
-		return err
+		return stageFailure("上传分片", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		message, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return fmt.Errorf("upload part %d returned %s: %s", part.Number()+1, resp.Status, strings.TrimSpace(string(message)))
+		return providerFailure("上传分片", resp.StatusCode, "")
 	}
 	return nil
 }

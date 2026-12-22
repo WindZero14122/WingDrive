@@ -25,6 +25,7 @@ const (
 )
 
 type Space struct {
+	MaxFileSize    uint64 `json:"maxFileSize,omitempty"`
 	Nickname       string `json:"nickname,omitempty"`
 	Available      uint64 `json:"available,omitempty"`
 	Capacity       uint64 `json:"capacity,omitempty"`

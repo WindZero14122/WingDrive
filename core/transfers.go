@@ -22,6 +22,7 @@ import (
 var errQueue = errors.New("queue storage unavailable")
 var errRunning = errors.New("active transfers")
 var errDuplicate = errors.New("duplicate destination")
+var errLocalUploadRead = errors.New("local upload source read failure")
 var errLocalUploadMissing = errors.New("local upload source missing")
 
 type transferSpec struct {
@@ -740,7 +741,7 @@ func localUploadError(err error) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return errLocalUploadMissing
 	}
-	return err
+	return errors.Join(errLocalUploadRead, err)
 }
 
 func jobFailureMessage(t *transfer, err error) string {
@@ -753,13 +754,27 @@ func jobFailureMessage(t *transfer, err error) string {
 	if errors.Is(err, drive.ErrUploadUnconfirmed) {
 		return "文件已传输，但云端结果未确认；请先核对目标文件"
 	}
+	if errors.Is(err, errLocalUploadRead) {
+		return "读取本地源文件或目录失败，请检查访问权限"
+	}
+	var limit *app.FamilyFileLimitError
+	if errors.As(err, &limit) {
+		return limit.Error()
+	}
+	var diagnosis *app.UploadFailure
+	if errors.As(err, &diagnosis) {
+		return diagnosis.Error()
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return "云端找不到目标文件或目录；本地文件未必缺失"
 	}
-	return transferMessage(err)
+	return classifiedTransferMessage(err, "上传失败，无法确定原因")
 }
 
 func transferMessage(err error) string {
+	return classifiedTransferMessage(err, "传输失败，请检查网络或重试")
+}
+func classifiedTransferMessage(err error, fallback string) string {
 	switch {
 	case errors.Is(err, errBulkReceipt):
 		return "上传结果尚无法确认；重试只核对云端，不会重传。"
@@ -786,7 +801,7 @@ func transferMessage(err error) string {
 	case errors.Is(err, errQueue):
 		return "无法保存断点"
 	default:
-		return "传输失败，请检查网络或重试"
+		return fallback
 	}
 }
 
