@@ -6,14 +6,31 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"math"
 	"os"
 	"strings"
 )
 
 const SliceSize = 10 << 20
 
+// PersonalSliceBytes selects the 189PC multipart geometry after staging.
+func PersonalSliceBytes(size int64) int64 {
+	const u int64 = SliceSize
+	switch {
+	case size <= 999*u:
+		return u
+	case size <= 1998*u:
+		return 2 * u
+	default:
+		n := 1 + (size-1)/(1999*u)
+		if n < 5 {
+			n = 5
+		}
+		return n * u
+	}
+}
+
 type fileSource struct {
+	sliceBytes     int64
 	parentID, name string
 	file           *os.File
 	info           os.FileInfo
@@ -25,6 +42,10 @@ type fileSource struct {
 }
 
 func NewFile(parentID, localPath, name string, overwrite bool) (Source, error) {
+	return NewPlannedFile(parentID, localPath, name, overwrite, false)
+}
+
+func NewPlannedFile(parentID, localPath, name string, overwrite, adaptive bool) (Source, error) {
 	file, err := os.Open(localPath)
 	if err != nil {
 		return nil, err
@@ -38,12 +59,24 @@ func NewFile(parentID, localPath, name string, overwrite bool) (Source, error) {
 		file.Close()
 		return nil, errors.New("upload source must be a regular file")
 	}
-	count := int(math.Ceil(float64(info.Size()) / float64(SliceSize)))
-	return &fileSource{parentID: parentID, name: name, file: file, info: info, partNames: make([]string, count), overwrite: overwrite}, nil
+	width := int64(SliceSize)
+	if adaptive {
+		width = PersonalSliceBytes(info.Size())
+	}
+	var count int64
+	if info.Size() > 0 {
+		count = 1 + (info.Size()-1)/width
+	}
+	if int64(int(count)) != count {
+		file.Close()
+		return nil, errors.New("too many upload parts")
+	}
+	return &fileSource{sliceBytes: width, parentID: parentID, name: name, file: file, info: info, partNames: make([]string, count), overwrite: overwrite}, nil
 }
 
-func (s *fileSource) Close() error     { return s.file.Close() }
-func (s *fileSource) ParentID() string { return s.parentID }
+func (s *fileSource) SliceBytes() int64 { return s.sliceBytes }
+func (s *fileSource) Close() error      { return s.file.Close() }
+func (s *fileSource) ParentID() string  { return s.parentID }
 func (s *fileSource) Name() string {
 	if s.name != "" {
 		return s.name
@@ -68,7 +101,16 @@ func (s *fileSource) SliceMD5() string {
 	return s.sliceMD5
 }
 func (s *fileSource) Part(number int64) Part {
-	return &sourcePart{number: int(number), name: s.partNames[number], data: io.NewSectionReader(s.file, number*SliceSize, SliceSize)}
+	if number < 0 || number >= int64(s.SliceCount()) {
+		return nil
+	}
+	return &sourcePart{number: int(number), name: s.partNames[number], data: sliceReader(s.file, s.Size(), s.sliceBytes, number)}
+}
+
+// Caller validates number against SliceCount: number*width cannot exceed size.
+func sliceReader(r io.ReaderAt, size, width, number int64) *io.SectionReader {
+	start := number * width
+	return io.NewSectionReader(r, start, min(width, size-start))
 }
 
 func (s *fileSource) hash() error {
@@ -76,8 +118,11 @@ func (s *fileSource) hash() error {
 	partDigests := make([]string, s.SliceCount())
 	buffer := make([]byte, 32<<10)
 	for part := 0; part < s.SliceCount(); part++ {
-		reader := io.NewSectionReader(s.file, int64(part*SliceSize), SliceSize)
-		if _, err := io.CopyBuffer(io.MultiWriter(whole, partHash), reader, buffer); err != nil {
+		reader := s.Part(int64(part)).Data()
+		if n, err := io.CopyBuffer(io.MultiWriter(whole, partHash), reader, buffer); err != nil || n != min(s.sliceBytes, s.Size()-int64(part)*s.sliceBytes) {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
 			s.err = errors.Join(s.err, err)
 			return err
 		}
