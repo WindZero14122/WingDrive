@@ -89,20 +89,55 @@ func sliceBytes(s pkg.Source) int64 {
 	return pkg.SliceSize
 }
 
-func (cp UploadCheckpoint) validPlan(s pkg.Source, p uploadProfile) bool {
+// planFor validates inexpensive checkpoint metadata before reading the source
+// or checking a family quota. Unknown length is rechecked after staging.
+func (cp UploadCheckpoint) planFor(p uploadProfile, parent, name string, size int64) (adaptive, valid bool) {
 	if cp.UploadID == "" {
-		return cp == (UploadCheckpoint{})
+		return p.scope == invoker.PersonalScope, cp == (UploadCheckpoint{})
 	}
-	if cp.Parent != s.ParentID() || cp.count() < 0 || cp.count() > s.SliceCount() {
-		return false
+	if cp.Parent != parent || cp.count() < 0 {
+		return false, false
 	}
+	if _, err := hex.DecodeString(cp.MD5); len(cp.MD5) != 32 || err != nil {
+		return false, false
+	}
+	width := int64(pkg.SliceSize)
 	switch cp.PlanVersion {
 	case 0:
-		return cp.Completed == 0 && cp.Scope == "" && cp.SourceName == "" && cp.SourceBytes == 0 && cp.SliceBytes == 0 && sliceBytes(s) == pkg.SliceSize
+		if cp.Completed != 0 || cp.Scope != "" || cp.SourceName != "" || cp.SourceBytes != 0 || cp.SliceBytes != 0 {
+			return false, false
+		}
 	case 1:
-		return cp.Parts == -1 && cp.Scope == personalUpload.prefix && cp.Scope == p.prefix && cp.SourceName == s.Name() && cp.SourceBytes == s.Size() && cp.SliceBytes == pkg.PersonalSliceBytes(s.Size()) && cp.SliceBytes == sliceBytes(s)
+		if cp.Parts != -1 || cp.Scope != personalUpload.prefix || cp.Scope != p.prefix || cp.SourceName != name ||
+			cp.SourceBytes < 0 || (size >= 0 && size != cp.SourceBytes) || cp.SliceBytes != pkg.PersonalSliceBytes(cp.SourceBytes) {
+			return false, false
+		}
+		width, size, adaptive = cp.SliceBytes, cp.SourceBytes, true
+	default:
+		return false, false
 	}
-	return false
+	if size >= 0 {
+		var count int64
+		if size > 0 {
+			count = 1 + (size-1)/width
+		}
+		if int64(cp.count()) > count {
+			return false, false
+		}
+	}
+	return adaptive, true
+}
+
+func (cp UploadCheckpoint) validPlan(s pkg.Source, p uploadProfile) bool {
+	adaptive, valid := cp.planFor(p, s.ParentID(), s.Name(), s.Size())
+	if !valid || cp.UploadID == "" {
+		return valid
+	}
+	width := int64(pkg.SliceSize)
+	if adaptive {
+		width = pkg.PersonalSliceBytes(s.Size())
+	}
+	return cp.count() <= s.SliceCount() && sliceBytes(s) == width
 }
 
 type uploadKey struct{}
@@ -158,11 +193,14 @@ func (u *uploader) Write(source pkg.Source) error {
 		return errors.New("upload source is nil")
 	}
 	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
+	if track != nil && !track.saved.validPlan(source, u.profile) {
+		return ErrSourceChanged
+	}
+	if err := u.validateSize(source.Size()); err != nil {
+		return err
+	}
 	if track != nil {
 		cp := track.saved
-		if !cp.validPlan(source, u.profile) {
-			return ErrSourceChanged
-		}
 		if cp.UploadID != "" {
 			finishHash := drive.TimeUploadStage(u.ctx, drive.UploadHash)
 			digest := source.MD5()
@@ -179,9 +217,6 @@ func (u *uploader) Write(source pkg.Source) error {
 		if err := u.api.invoker.GetContext(u.ctx, "/keepUserSession.action", nil, new(any)); err != nil && !errors.Is(err, io.EOF) {
 			return stageFailure("检查个人云会话", err)
 		}
-	}
-	if err := u.validateSize(source.Size()); err != nil {
-		return err
 	}
 	if track != nil && track.saved.UploadID != "" {
 		cp := track.saved

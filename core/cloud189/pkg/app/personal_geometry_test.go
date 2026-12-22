@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	pkg "github.com/gowsp/cloud189/internal/app/upload"
+	"github.com/gowsp/cloud189/pkg/drive"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -188,3 +189,67 @@ func TestFinalPartReplaysNeitherLegacyNorAdaptiveAcknowledgments(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteReaderSelectsPlanBeforeStaging(t *testing.T) {
+	const size int64 = 49150705091
+	legacy := UploadCheckpoint{UploadID: "id", MD5: "8D777F385D3DFEC8815D20F7496026DC", Parent: "parent", Parts: 4687}
+	next := UploadCheckpoint{UploadID: "id", MD5: legacy.MD5, Parent: "parent", Parts: -1, PlanVersion: 1, Scope: "/person", SourceName: "f", SourceBytes: size, SliceBytes: 50 << 20, Completed: 937}
+	for _, tc := range []struct {
+		cp           UploadCheckpoint
+		p            uploadProfile
+		size         int64
+		adaptive, ok bool
+	}{
+		{UploadCheckpoint{}, personalUpload, size, true, true}, {UploadCheckpoint{}, familyUpload, size, false, true},
+		{UploadCheckpoint{}, personalUpload, -1, true, true}, {legacy, personalUpload, size, false, true},
+		{legacy, familyUpload, size, false, true}, {next, personalUpload, size, true, true}, {next, personalUpload, -1, true, true},
+		{next, familyUpload, size, false, false}, {next, personalUpload, size - 1, false, false},
+	} {
+		adaptive, valid := tc.cp.planFor(tc.p, "parent", "f", tc.size)
+		if adaptive != tc.adaptive || valid != tc.ok {
+			t.Fatal(tc, adaptive, valid)
+		}
+	}
+}
+func TestFamilyResumedQuotaPrecedesReadOrHash(t *testing.T) {
+	const size int64 = 49150705091
+	calls := atomic.Int32{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); http.Error(w, "unexpected request", 500) }))
+	defer srv.Close()
+	f := newTestFamilyAPI(t, srv.URL)
+	f.maxFileSize = 4 << 30
+	raw := &staticUpload{parentID: f.root.ID(), name: "f"}
+	legacy := UploadCheckpoint{UploadID: "id", Parent: raw.parentID, MD5: raw.MD5(), Parts: 400}
+	wrongScope := legacy
+	wrongScope.Scope = "/person"
+	wrongPlan := legacy
+	wrongPlan.PlanVersion = 7
+	wrongParent := legacy
+	wrongParent.Parent = "changed"
+	tooMany := legacy
+	tooMany.Parts = 4689
+	for _, tc := range []struct {
+		cp    UploadCheckpoint
+		quota bool
+	}{{UploadCheckpoint{}, true}, {legacy, true}, {wrongScope, false}, {wrongPlan, false}, {wrongParent, false}, {tooMany, false}} {
+		reader := new(badLocalReader)
+		ctx := TrackUpload(context.Background(), tc.cp, func(UploadCheckpoint) error { t.Fatal("unexpected save"); return nil })
+		err := (&familyBackend{family: f}).Put(ctx, f.root, "f", reader, size, drive.PutOptions{})
+		var limit *FamilyFileLimitError
+		if errors.As(err, &limit) != tc.quota || (!tc.quota && !errors.Is(err, ErrSourceChanged)) || reader.calls != 0 || calls.Load() != 0 {
+			t.Fatalf("cp=%+v calls=%d reads=%d err=%v", tc.cp, calls.Load(), reader.calls, err)
+		}
+		// Unknown declared length reaches the Writer only after staging; its
+		// actual size must still reject before computing the full-file digest.
+		u := newTestFamilyUploader(f, srv.URL)
+		u.ctx = ctx
+		e := u.Write(noHashSource{geometrySource{raw, size, pkg.SliceSize}})
+		if errors.As(e, &limit) != tc.quota || (!tc.quota && !errors.Is(e, ErrSourceChanged)) || calls.Load() != 0 {
+			t.Fatal(e)
+		}
+	}
+}
+
+type noHashSource struct{ geometrySource }
+
+func (noHashSource) MD5() string { panic("quota must precede whole-file hash") }

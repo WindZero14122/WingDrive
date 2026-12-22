@@ -302,8 +302,20 @@ func (b *familyBackend) CopyToPersonal(ctx context.Context, target drive.Entry, 
 
 func writeReader(ctx context.Context, writer appupload.Writer, parent drive.Entry, name string, r io.Reader, size int64, options drive.PutOptions) error {
 	finish := drive.TimeUploadStage(ctx, drive.UploadPrepare)
-	track, _ := ctx.Value(uploadKey{}).(*tracking)
-	if preflight, ok := writer.(interface{ validateSize(int64) error }); ok && size >= 0 && (track == nil || track.saved == (UploadCheckpoint{})) {
+	adaptive := false
+	if u, ok := writer.(*uploader); ok {
+		var cp UploadCheckpoint
+		if track, _ := ctx.Value(uploadKey{}).(*tracking); track != nil {
+			cp = track.saved
+		}
+		var valid bool
+		adaptive, valid = cp.planFor(u.profile, parent.ID(), name, size)
+		if !valid {
+			finish()
+			return ErrSourceChanged
+		}
+	}
+	if preflight, ok := writer.(interface{ validateSize(int64) error }); ok && size >= 0 {
 		if err := preflight.validateSize(size); err != nil {
 			finish()
 			return err
@@ -315,8 +327,6 @@ func writeReader(ctx context.Context, writer appupload.Writer, parent drive.Entr
 		return preparationFailure(err)
 	}
 	defer os.Remove(path)
-	u, concrete := writer.(*uploader)
-	adaptive := concrete && u.profile == personalUpload && (track == nil || track.saved.UploadID == "" || track.saved.PlanVersion != 0)
 	source, err := appupload.NewPlannedFile(parent.ID(), path, name, options.Overwrite, adaptive)
 	finish()
 	if err != nil {
