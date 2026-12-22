@@ -23,6 +23,7 @@ type request struct {
 	StagedIdentity, ContentSha256     string
 	Size                              int64
 	ProofID                           string
+	BackupScanDetails                 bool
 	SourceOnly                        bool
 	PreviewIdentity                   string
 	Offset, Count                     int

@@ -62,9 +62,32 @@ extension Backups on _DriveState {
   Future<void> scanOne(String id, {bool manual = false}) async {
     scanDue[id] = DateTime.now().add(const Duration(minutes: 5));
     try {
-      final count = await core!.call('scanBackup', options: {'ID': id}) as int;
+      final result = await core!.call(
+        'scanBackup',
+        options: {'ID': id, 'BackupScanDetails': true},
+      );
+      final details = result is Map ? result : null;
+      final count = details == null ? result as int : details['Added'] as int;
+      final warnings = <String>[
+        for (final item in const {
+          'Links': '链接',
+          'Names': '不支持的名称',
+          'Conflicts': '重名项',
+          'Unreadable': '无法读取的项',
+          'TooWide': '单层条目超过 65536 的目录',
+          'TooDeep': '嵌套超过 128 层的目录',
+          'Other': '其他不支持的项',
+        }.entries)
+          if (((details?[item.key] as int?) ?? 0) > 0)
+            '${item.value} ${details![item.key]}',
+      ];
       if (!mounted) return;
-      final text = count == 0 ? '没有新增任务' : '已添加 $count 项传输';
+      final base = count == 0 ? '没有新增任务' : '已添加 $count 项传输';
+      final text = [
+        base,
+        if (warnings.isNotEmpty) '已跳过：${warnings.join('、')}（未备份）',
+        if (details?['Pending'] == true) '本轮未全部加入，将在后续扫描继续；队列已满时需先腾出空间',
+      ].join('；');
       scanStatus[id] = '${TimeOfDay.now().format(context)}  $text';
       if (count > 0) applyJobs(await core!.call('jobs'));
       if (mounted && (manual || count > 0)) notice(text);

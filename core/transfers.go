@@ -25,6 +25,8 @@ var errDuplicate = errors.New("duplicate destination")
 var errLocalUploadMissing = errors.New("local upload source missing")
 
 type transferSpec struct {
+	backupSourceID          string
+	backupSourceStamp       [2]int64
 	androidStagePreflight   string // derived locally; never serialized
 	StagedIdentity          string `json:",omitempty"`
 	StagedContentSha256     string `json:",omitempty"`
@@ -43,6 +45,7 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
+	BackupSourceID               string           `json:",omitempty"`
 	StagedMD5                    string           `json:",omitempty"`
 	BulkID                       string           `json:",omitempty"`
 	BulkCommitParent             string           `json:",omitempty"`
@@ -257,6 +260,9 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 			}
 			return q.scanSync(ctx, b, d)
 		}
+		if r.BackupScanDetails {
+			return q.scanBackupReport(parent, r.ID)
+		}
 		return q.scanBackup(parent, r.ID)
 	}
 	if r.Op == "enqueue" {
@@ -359,7 +365,23 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 			t.TwoWay = b.TwoWay
 		}
 		if t.Upload {
-			info, err := os.Lstat(t.Local)
+			var info fs.FileInfo
+			var err error
+			if backup != "" && !t.TwoWay {
+				t.BackupSourceID = spec.backupSourceID
+				f, key, e := backupSource(t)
+				if e != nil {
+					return e
+				}
+				info, err = f.Stat()
+				f.Close()
+				t.BackupSourceID = key
+				if err == nil && spec.backupSourceID != "" && backupStamp(info) != spec.backupSourceStamp {
+					return errBackupRoot
+				}
+			} else {
+				info, err = os.Lstat(t.Local)
+			}
 			if err != nil {
 				return err
 			}
@@ -611,6 +633,17 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 			receiptID = receipt.ID()
 		}
 	} else {
+		var pinned *os.File
+		if err == nil && t.BackupID != "" && t.Upload && !t.TwoWay {
+			pinned, _, err = backupSource(t)
+			if err == nil {
+				defer pinned.Close()
+				i, e := pinned.Stat()
+				if e != nil || i.IsDir() != t.Dir || (!t.Dir && !i.Mode().IsRegular()) || backupStamp(i) != [2]int64{t.Size, t.Modified} {
+					err = app.ErrSourceChanged
+				}
+			}
+		}
 		if err == nil && t.BulkID != "" {
 			err = q.bulk.verifySource(t)
 		}
@@ -624,7 +657,7 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 		}
 		if err == nil && !t.Dir {
 			if t.Upload {
-				err = q.upload(ctx, d, t, &receiptID)
+				err = q.uploadPinned(ctx, d, t, &receiptID, pinned)
 			} else {
 				err = q.download(ctx, d, t)
 			}
@@ -757,7 +790,16 @@ func (q *transferQueue) recordUploadCommit(t *transfer, digest, parent string, s
 }
 
 func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer, receiptID *string) error {
-	info, err := os.Lstat(t.Local)
+	return q.uploadPinned(ctx, d, t, receiptID, nil)
+}
+func (q *transferQueue) uploadPinned(ctx context.Context, d *drive.FS, t *transfer, receiptID *string, pinned *os.File) error {
+	var info fs.FileInfo
+	var err error
+	if pinned != nil {
+		info, err = pinned.Stat()
+	} else {
+		info, err = os.Lstat(t.Local)
+	}
 	if err != nil {
 		return localUploadError(err)
 	}
@@ -832,11 +874,15 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer, re
 	})
 	options := drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil, ParentID: parentID}
 	var entry drive.Entry
-	file, openErr := os.Open(t.Local)
-	if openErr != nil {
-		return localUploadError(openErr)
+	file := pinned
+	if file == nil {
+		var openErr error
+		file, openErr = os.Open(t.Local)
+		if openErr != nil {
+			return localUploadError(openErr)
+		}
+		defer file.Close()
 	}
-	defer file.Close()
 	opened, statErr := file.Stat()
 	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
 		opened.Size() != t.Size || opened.ModTime().UnixNano() != t.Modified {
