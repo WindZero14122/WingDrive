@@ -20,7 +20,7 @@ type backupView struct {
 	Paused                  bool
 }
 type backupRule struct {
-	scanAfter string            // transient fairness cursor for concurrently changing leaves
+	ScanAfter string            `json:",omitempty"` // persisted traversal cursor, atomically committed with accepted work
 	Common    map[string]string `json:",omitempty"`
 	backupView
 	Identity string
@@ -118,7 +118,18 @@ func (q *transferQueue) markBackup(t *transfer) {
 				}
 				return
 			}
-			b.Files[rel] = [2]int64{t.Size, t.Modified}
+			stamp := [2]int64{t.Size, t.Modified}
+			if prev, ok := b.Files[rel]; ok && prev == stamp {
+				return
+			}
+			if t.ReceiptPending && t.BackupSourceID == "" && !backupRowFits(b, q.items, []transferSpec{t.transferSpec}, backupStampRowBudget) {
+				// The receipt is confirmed; never retry it merely because the
+				// old, already-full rule cannot hold another success stamp.
+				// Retain this small done row as a durable stop marker.
+				t.BackupStampHeld = true
+				return
+			}
+			b.Files[rel] = stamp
 		}
 	}
 }

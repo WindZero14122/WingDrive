@@ -118,7 +118,14 @@ func (q *transferQueue) scanBackupReport(ctx context.Context, id string) (r back
 		q.mu.Unlock()
 		return r, errBackupRule
 	}
-	after := b.scanAfter
+	for _, t := range q.items {
+		if t.BackupStampHeld && t.BackupID == id {
+			q.mu.Unlock()
+			r.StampLimit = true
+			return r, nil
+		}
+	}
+	after := b.ScanAfter
 	before := false
 	stamps := maps.Clone(b.Files)
 	reserved := backupReserved(q.items)
@@ -235,31 +242,17 @@ func (q *transferQueue) scanBackupReport(ctx context.Context, id string) (r back
 	if e = walk(root, ".", b.Path, b.Identity, 0); e != nil {
 		return r, e
 	}
-	hitBatch := r.Pending
-	result, err := q.commitBackupBatch(ctx, b, root, batch, r)
-	if err == nil && !result.StampLimit {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if q.rule(id) == b && b.scanAfter == after {
-			if hitBatch && len(batch) > 0 && (result.SourceChanged > 0 || result.Links > 0 || after != "") {
-				rel, _ := filepath.Rel(b.Local, batch[len(batch)-1].spec.Local)
-				b.scanAfter = backupOrder(rel)
-			} else if !hitBatch {
-				b.scanAfter = ""
-				if before {
-					result.Pending = true
-				}
-			}
-		}
-	}
-	return result, err
+	return q.commitBackupCycle(ctx, b, root, batch, r, after, before)
 }
 func backupOrder(rel string) string { return strings.ReplaceAll(filepath.ToSlash(rel), "/", "\x00") }
 func (q *transferQueue) commitBackupBatch(ctx context.Context, b *backupRule, root *os.File, batch []backupLeaf, r backupScanReport) (backupScanReport, error) {
+	return q.commitBackupCycle(ctx, b, root, batch, r, "", false)
+}
+func (q *transferQueue) commitBackupCycle(ctx context.Context, b *backupRule, root *os.File, batch []backupLeaf, r backupScanReport, after string, before bool) (backupScanReport, error) {
 	id := b.ID
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.rule(id) != b {
+	if q.rule(id) != b || b.ScanAfter != after {
 		return r, errBackupRule
 	}
 	if e := ctx.Err(); e != nil {
@@ -270,6 +263,13 @@ func (q *transferQueue) commitBackupBatch(ctx context.Context, b *backupRule, ro
 		return r, errBackupRoot
 	}
 	defer check.Close()
+	for _, t := range q.items {
+		if t.BackupStampHeld && t.BackupID == id {
+			r.StampLimit = true
+			r.Pending = false
+			return r, nil
+		}
+	}
 	reserved := backupReserved(q.items)
 	var specs []transferSpec
 	for _, leaf := range batch {
@@ -309,7 +309,21 @@ func (q *transferQueue) commitBackupBatch(ctx context.Context, b *backupRule, ro
 		s.backupSourceInfo = info
 		specs = append(specs, s)
 	}
+	nextCursor := ""
+	if r.Pending && len(batch) > 0 {
+		rel, _ := filepath.Rel(b.Local, batch[len(batch)-1].spec.Local)
+		nextCursor = backupOrder(rel)
+	} else if before {
+		r.Pending = true
+	}
 	if len(specs) == 0 {
+		if nextCursor != after {
+			b.ScanAfter = nextCursor
+			if e = q.save(); e != nil {
+				b.ScanAfter = after
+				return r, e
+			}
+		}
 		return r, nil
 	}
 	// Recycle only this rule's recorded successful rows when queue space is
@@ -320,7 +334,7 @@ func (q *transferQueue) commitBackupBatch(ctx context.Context, b *backupRule, ro
 		for _, t := range old {
 			rel, e := filepath.Rel(b.Local, t.Local)
 			v, ok := b.Files[rel]
-			if need > 0 && e == nil && ok && v == [2]int64{t.Size, t.Modified} && t.BackupID == id && t.State == "done" {
+			if need > 0 && e == nil && ok && v == [2]int64{t.Size, t.Modified} && t.BackupID == id && !t.BackupStampHeld && t.State == "done" {
 				need--
 				continue
 			}
@@ -330,19 +344,26 @@ func (q *transferQueue) commitBackupBatch(ctx context.Context, b *backupRule, ro
 	}
 	n := min(len(specs), maxJobs-len(q.items))
 	if n < len(specs) {
+		if n > 0 {
+			rel, _ := filepath.Rel(b.Local, specs[n-1].Local)
+			nextCursor = backupOrder(rel)
+		}
 		r.Pending = true
 	}
 	if n == 0 {
 		q.items = old
 		return r, nil
 	}
+	b.ScanAfter = nextCursor
 	if !backupRowFits(b, q.items, specs[:n], backupStampRowBudget) {
+		b.ScanAfter = after
 		q.items = old
 		r.StampLimit = true
 		r.Pending = false
 		return r, nil
 	}
 	if e = q.enqueueFor(specs[:n], id); e != nil {
+		b.ScanAfter = after
 		q.items = old
 		return r, e
 	}

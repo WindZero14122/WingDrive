@@ -46,6 +46,7 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
+	BackupStampHeld              bool             `json:",omitempty"`
 	BackupSourceID               string           `json:",omitempty"`
 	StagedMD5                    string           `json:",omitempty"`
 	BulkID                       string           `json:",omitempty"`
@@ -463,7 +464,9 @@ func (q *transferQueue) command(r request) error {
 	case "enqueue":
 		return q.enqueue(r.Tasks)
 	case "clearDone":
-		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool { return t.BulkID == "" && t.finished() })
+		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool {
+			return t.BulkID == "" && t.finished() && !(t.BackupStampHeld && q.rule(t.BackupID) != nil)
+		})
 		return q.save()
 	}
 	for i, t := range q.items {
@@ -505,6 +508,9 @@ func (q *transferQueue) command(r request) error {
 			t.State = "queued"
 			t.Error = ""
 		case "discard":
+			if t.BackupStampHeld && q.rule(t.BackupID) != nil {
+				return errBackupStampLimit
+			}
 			if !t.Upload && !t.finished() {
 				if err := removePart(t); err != nil {
 					return err
@@ -615,14 +621,14 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 // Takes the selected account drive; tests use a read-only synthetic receipt backend.
 func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer, err error) {
 	var receiptID string
-	if err == nil && t.BackupID != "" {
+	if err == nil && t.BackupID != "" && !(t.ReceiptPending && t.Upload && !t.TwoWay && t.BulkID == "") {
 		if identity, e := backupIdentity(t.BackupFolder); e != nil || identity != t.BackupIdentity {
 			err = errBackupRoot
 		}
 	}
 	// Old queues did not reserve stamp space before accepting work. Do not
 	// grow a nearly-full legacy rule past the encrypted database row limit.
-	if err == nil && t.Upload && t.BackupID != "" && !t.TwoWay && t.BackupSourceID == "" {
+	if err == nil && t.Upload && !t.ReceiptPending && t.BackupID != "" && !t.TwoWay && t.BackupSourceID == "" {
 		q.mu.Lock()
 		if b := q.rule(t.BackupID); b != nil && !backupRowFits(b, q.items, []transferSpec{t.transferSpec}, backupStampRowBudget) {
 			err = errBackupStampLimit
