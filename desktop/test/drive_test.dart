@@ -12,6 +12,7 @@ import 'package:wingdrive/main.dart';
 
 class Fake extends Core {
   int many = 0;
+  Object scanResult = 0;
   final listed = <(String, String)>[];
   List<Map> rules = [];
   bool multiple = false, second = false;
@@ -79,7 +80,7 @@ class Fake extends Core {
       ];
       return rules;
     }
-    if (op == 'scanBackup') return 0;
+    if (op == 'scanBackup') return scanResult;
     if (op == 'pauseBackup') {
       rules.single['Paused'] = true;
       return rules;
@@ -320,11 +321,14 @@ void main() {
     expect(find.text('启用同步'), findsOneWidget);
     expect(find.textContaining('单侧删除会被补回'), findsOneWidget);
     await press(find.text('单向备份'));
+    fake.scanResult = {'Added': 0, 'Links': 8, 'Pending': true};
     await press(find.text('启用备份'));
     expect(fake.mutation?['TwoWay'], false);
     await t.pump(const Duration(seconds: 1));
     expect(fake.ops.where((op) => op == 'scanBackup'), hasLength(1));
     await press(find.text('备份与同步'));
+    expect(find.textContaining('链接 8'), findsOneWidget);
+    expect(find.textContaining('后续扫描'), findsOneWidget);
     await press(find.byTooltip('暂停备份'));
     expect(fake.rules.single['Paused'], true);
     await t.pump(const Duration(minutes: 6));

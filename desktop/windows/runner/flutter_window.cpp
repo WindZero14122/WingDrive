@@ -52,6 +52,13 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "wingdrive/integration",
       &flutter::StandardMethodCodec::GetInstance());
   system.SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() == "openOfficialCloud") {
+      // Constant destination only; never pass desktop credentials or QR data.
+      const auto handle = ShellExecuteW(GetHandle(), L"open", L"https://cloud.189.cn/",
+                                        nullptr, nullptr, SW_SHOWNORMAL);
+      result->Success(flutter::EncodableValue(reinterpret_cast<INT_PTR>(handle) > 32));
+      return;
+    }
     if (call.method_name() == "next") {
       if (uploads_.empty()) { result->Success(); return; }
       result->Success(flutter::EncodableValue(uploads_.front()));

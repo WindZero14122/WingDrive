@@ -25,6 +25,9 @@ var errDuplicate = errors.New("duplicate destination")
 var errLocalUploadMissing = errors.New("local upload source missing")
 
 type transferSpec struct {
+	backupSourceID          string
+	backupSourceStamp       [2]int64
+	backupSourceInfo        fs.FileInfo
 	androidStagePreflight   string // derived locally; never serialized
 	StagedIdentity          string `json:",omitempty"`
 	StagedContentSha256     string `json:",omitempty"`
@@ -43,6 +46,8 @@ type transferView struct {
 	Done              int64
 }
 type transfer struct {
+	BackupStampHeld              bool             `json:",omitempty"`
+	BackupSourceID               string           `json:",omitempty"`
 	StagedMD5                    string           `json:",omitempty"`
 	BulkID                       string           `json:",omitempty"`
 	BulkCommitParent             string           `json:",omitempty"`
@@ -257,6 +262,9 @@ func (s *session) transfers(parent context.Context, r request) (any, error) {
 			}
 			return q.scanSync(ctx, b, d)
 		}
+		if r.BackupScanDetails {
+			return q.scanBackupReport(parent, r.ID)
+		}
 		return q.scanBackup(parent, r.ID)
 	}
 	if r.Op == "enqueue" {
@@ -359,7 +367,27 @@ func (q *transferQueue) enqueueFor(specs []transferSpec, backup string) error {
 			t.TwoWay = b.TwoWay
 		}
 		if t.Upload {
-			info, err := os.Lstat(t.Local)
+			var info fs.FileInfo
+			var err error
+			if backup != "" && !t.TwoWay && spec.backupSourceInfo != nil {
+				info = spec.backupSourceInfo
+				t.BackupSourceID = spec.backupSourceID
+				t.backupSourceInfo = nil
+			} else if backup != "" && !t.TwoWay {
+				t.BackupSourceID = spec.backupSourceID
+				f, key, e := backupSource(t)
+				if e != nil {
+					return e
+				}
+				info, err = f.Stat()
+				f.Close()
+				t.BackupSourceID = key
+				if err == nil && spec.backupSourceID != "" && backupStamp(info) != spec.backupSourceStamp {
+					return errBackupRoot
+				}
+			} else {
+				info, err = os.Lstat(t.Local)
+			}
 			if err != nil {
 				return err
 			}
@@ -436,7 +464,9 @@ func (q *transferQueue) command(r request) error {
 	case "enqueue":
 		return q.enqueue(r.Tasks)
 	case "clearDone":
-		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool { return t.BulkID == "" && t.finished() })
+		q.items = slices.DeleteFunc(q.items, func(t *transfer) bool {
+			return t.BulkID == "" && t.finished() && !(t.BackupStampHeld && q.rule(t.BackupID) != nil)
+		})
 		return q.save()
 	}
 	for i, t := range q.items {
@@ -478,6 +508,9 @@ func (q *transferQueue) command(r request) error {
 			t.State = "queued"
 			t.Error = ""
 		case "discard":
+			if t.BackupStampHeld && q.rule(t.BackupID) != nil {
+				return errBackupStampLimit
+			}
 			if !t.Upload && !t.finished() {
 				if err := removePart(t); err != nil {
 					return err
@@ -588,10 +621,19 @@ func (q *transferQueue) work(ctx context.Context, c *app.Client, t *transfer) {
 // Takes the selected account drive; tests use a read-only synthetic receipt backend.
 func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer, err error) {
 	var receiptID string
-	if err == nil && t.BackupID != "" {
+	if err == nil && t.BackupID != "" && !(t.ReceiptPending && t.Upload && !t.TwoWay && t.BulkID == "") {
 		if identity, e := backupIdentity(t.BackupFolder); e != nil || identity != t.BackupIdentity {
 			err = errBackupRoot
 		}
+	}
+	// Old queues did not reserve stamp space before accepting work. Do not
+	// grow a nearly-full legacy rule past the encrypted database row limit.
+	if err == nil && t.Upload && !t.ReceiptPending && t.BackupID != "" && !t.TwoWay && t.BackupSourceID == "" {
+		q.mu.Lock()
+		if b := q.rule(t.BackupID); b != nil && !backupRowFits(b, q.items, []transferSpec{t.transferSpec}, backupStampRowBudget) {
+			err = errBackupStampLimit
+		}
+		q.mu.Unlock()
 	}
 	// A possible remote commit is always reconciled read-only, even if the
 	// source no longer exists. In particular, it may not recreate directories.
@@ -611,6 +653,17 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 			receiptID = receipt.ID()
 		}
 	} else {
+		var pinned *os.File
+		if err == nil && t.BackupID != "" && t.Upload && !t.TwoWay {
+			pinned, _, err = backupSource(t)
+			if err == nil {
+				defer pinned.Close()
+				i, e := pinned.Stat()
+				if e != nil || i.IsDir() != t.Dir || (!t.Dir && !i.Mode().IsRegular()) || backupStamp(i) != [2]int64{t.Size, t.Modified} {
+					err = app.ErrSourceChanged
+				}
+			}
+		}
 		if err == nil && t.BulkID != "" {
 			err = q.bulk.verifySource(t)
 		}
@@ -624,7 +677,7 @@ func (q *transferQueue) workDrive(ctx context.Context, d *drive.FS, t *transfer,
 		}
 		if err == nil && !t.Dir {
 			if t.Upload {
-				err = q.upload(ctx, d, t, &receiptID)
+				err = q.uploadPinned(ctx, d, t, &receiptID, pinned)
 			} else {
 				err = q.download(ctx, d, t)
 			}
@@ -712,6 +765,10 @@ func transferMessage(err error) string {
 		return "上传结果尚无法确认；重试只核对云端，不会重传。"
 	case errors.Is(err, drive.ErrUploadParentChanged):
 		return "云端目标目录已变化，未提交上传。请重新选择目标目录。"
+	case errors.Is(err, errBackupStampLimit):
+		return "本规则的文件记录已达安全上限；请按子目录拆分规则"
+	case errors.Is(err, errBackupLink):
+		return "备份源已变为链接，未上传"
 	case errors.Is(err, errBackupRoot):
 		return "备份源目录已变化，未上传"
 	case errors.Is(err, errUnsafeTree):
@@ -757,7 +814,16 @@ func (q *transferQueue) recordUploadCommit(t *transfer, digest, parent string, s
 }
 
 func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer, receiptID *string) error {
-	info, err := os.Lstat(t.Local)
+	return q.uploadPinned(ctx, d, t, receiptID, nil)
+}
+func (q *transferQueue) uploadPinned(ctx context.Context, d *drive.FS, t *transfer, receiptID *string, pinned *os.File) error {
+	var info fs.FileInfo
+	var err error
+	if pinned != nil {
+		info, err = pinned.Stat()
+	} else {
+		info, err = os.Lstat(t.Local)
+	}
 	if err != nil {
 		return localUploadError(err)
 	}
@@ -832,11 +898,15 @@ func (q *transferQueue) upload(ctx context.Context, d *drive.FS, t *transfer, re
 	})
 	options := drive.PutOptions{Exclusive: true, Overwrite: t.replace != nil, ParentID: parentID}
 	var entry drive.Entry
-	file, openErr := os.Open(t.Local)
-	if openErr != nil {
-		return localUploadError(openErr)
+	file := pinned
+	if file == nil {
+		var openErr error
+		file, openErr = os.Open(t.Local)
+		if openErr != nil {
+			return localUploadError(openErr)
+		}
+		defer file.Close()
 	}
-	defer file.Close()
 	opened, statErr := file.Stat()
 	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
 		opened.Size() != t.Size || opened.ModTime().UnixNano() != t.Modified {

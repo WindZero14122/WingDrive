@@ -21,7 +21,7 @@ func TestPortalAccountIdentityMismatchesAndMissingProof(t *testing.T) {
 		{"same mask", "fixture-***", `{"res_code":0,"loginName":"fixture-***"}`, ErrPortalIdentityUnavailable},
 		{"distinct", "fixture-other", `{"res_code":0,"loginName":"fixture-account"}`, ErrMismatch},
 		{"no case folding", "Fixture-account", `{"res_code":0,"loginName":"fixture-account"}`, ErrMismatch},
-		{"profile unavailable", "fixture-account", `{"res_code":1}`, ErrPortal},
+		{"profile unavailable", "fixture-account", `{"res_code":1}`, ErrPortalProfile},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := New("", "")

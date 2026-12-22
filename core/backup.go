@@ -1,12 +1,10 @@
 package main
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -22,7 +20,8 @@ type backupView struct {
 	Paused                  bool
 }
 type backupRule struct {
-	Common map[string]string `json:",omitempty"`
+	ScanAfter string            `json:",omitempty"` // persisted traversal cursor, atomically committed with accepted work
+	Common    map[string]string `json:",omitempty"`
 	backupView
 	Identity string
 	Files    map[string][2]int64
@@ -119,65 +118,18 @@ func (q *transferQueue) markBackup(t *transfer) {
 				}
 				return
 			}
-			b.Files[rel] = [2]int64{t.Size, t.Modified}
+			stamp := [2]int64{t.Size, t.Modified}
+			if prev, ok := b.Files[rel]; ok && prev == stamp {
+				return
+			}
+			if t.ReceiptPending && t.BackupSourceID == "" && !backupRowFits(b, q.items, []transferSpec{t.transferSpec}, backupStampRowBudget) {
+				// The receipt is confirmed; never retry it merely because the
+				// old, already-full rule cannot hold another success stamp.
+				// Retain this small done row as a durable stop marker.
+				t.BackupStampHeld = true
+				return
+			}
+			b.Files[rel] = stamp
 		}
 	}
-}
-
-func (q *transferQueue) scanBackup(ctx context.Context, id string) (int, error) {
-	q.mu.Lock()
-	b := q.rule(id)
-	q.mu.Unlock()
-	if b == nil || b.Paused || b.TwoWay {
-		return 0, errBackupRule
-	}
-	if identity, err := backupIdentity(b.Local); err != nil || identity != b.Identity {
-		return 0, errBackupRoot
-	}
-	plan := folderPlan{remaining: maxJobs}
-	spec := transferSpec{Upload: true, Dir: true, Root: filepath.Dir(b.Local), Local: b.Local, Family: b.Family, Path: b.Path, Base: b.Path}
-	if err := plan.upload(ctx, spec, 0); err != nil {
-		return 0, err
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.rule(id) != b {
-		return 0, errBackupRule
-	}
-	todo := make([]transferSpec, 0, len(plan.tasks))
-	for _, s := range plan.tasks {
-		name := filepath.Base(s.Local)
-		if strings.HasPrefix(name, ".wing-") && strings.HasSuffix(name, ".part") {
-			continue
-		}
-		if slices.ContainsFunc(q.items, func(t *transfer) bool {
-			return !t.finished() && t.Upload && t.Family == s.Family && t.Path == s.Path && strings.EqualFold(filepath.Base(t.Local), name)
-		}) {
-			continue
-		}
-		info, err := os.Lstat(s.Local)
-		if err != nil {
-			return 0, err
-		}
-		size := info.Size()
-		if s.Dir {
-			size = 0
-		}
-		rel, err := filepath.Rel(b.Local, s.Local)
-		if err != nil || !filepath.IsLocal(rel) {
-			return 0, errBackupRoot
-		}
-		if prev, ok := b.Files[rel]; ok && prev == [2]int64{size, info.ModTime().UnixNano()} {
-			continue
-		}
-		todo = append(todo, s)
-	}
-	if len(todo) == 0 {
-		return 0, nil
-	}
-	if err := q.enqueueFor(todo, id); err != nil {
-		return 0, err
-	}
-	q.start()
-	return len(todo), nil
 }
