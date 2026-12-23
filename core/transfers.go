@@ -915,7 +915,7 @@ func (q *transferQueue) uploadPinned(ctx context.Context, d *drive.FS, t *transf
 		defer q.mu.Unlock()
 		t.Checkpoint = cp
 		t.sent = 0
-		t.Done = min(t.Size, int64(cp.Parts)*app.UploadPartSize)
+		t.Done = cp.ProgressBytes(t.Size)
 		return q.save()
 	})
 	ctx = app.WrapUploadBody(ctx, func(r io.Reader) io.Reader {

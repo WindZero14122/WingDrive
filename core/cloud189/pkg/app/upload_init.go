@@ -50,9 +50,96 @@ type uploader struct {
 }
 
 type UploadCheckpoint struct {
-	UploadID, MD5, Parent string
-	Parts                 int
+	UploadID, MD5, Parent   string
+	Parts                   int
+	PlanVersion             int    `json:",omitempty"`
+	SliceBytes, SourceBytes int64  `json:",omitempty"`
+	Completed               int    `json:",omitempty"`
+	Scope, SourceName       string `json:",omitempty"`
 }
+
+// Parts stays negative for versioned sessions: older clients reject these
+// before requesting a part URL or committing with obsolete boundaries.
+func (cp UploadCheckpoint) count() int {
+	if cp.PlanVersion == 1 {
+		return cp.Completed
+	}
+	return cp.Parts
+}
+
+func (cp UploadCheckpoint) ProgressBytes(size int64) int64 {
+	width := int64(pkg.SliceSize)
+	if cp.PlanVersion == 1 {
+		width = cp.SliceBytes
+	}
+	n := int64(cp.count())
+	if width <= 0 || n <= 0 || size <= 0 {
+		return 0
+	}
+	if n > size/width {
+		return size
+	}
+	return n * width
+}
+
+func sliceBytes(s pkg.Source) int64 {
+	if v, ok := s.(interface{ SliceBytes() int64 }); ok {
+		return v.SliceBytes()
+	}
+	return pkg.SliceSize
+}
+
+// planFor validates inexpensive checkpoint metadata before reading the source
+// or checking a family quota. Unknown length is rechecked after staging.
+func (cp UploadCheckpoint) planFor(p uploadProfile, parent, name string, size int64) (adaptive, valid bool) {
+	if cp.UploadID == "" {
+		return p.scope == invoker.PersonalScope, cp == (UploadCheckpoint{})
+	}
+	if cp.Parent != parent || cp.count() < 0 {
+		return false, false
+	}
+	if _, err := hex.DecodeString(cp.MD5); len(cp.MD5) != 32 || err != nil {
+		return false, false
+	}
+	width := int64(pkg.SliceSize)
+	switch cp.PlanVersion {
+	case 0:
+		if cp.Completed != 0 || cp.Scope != "" || cp.SourceName != "" || cp.SourceBytes != 0 || cp.SliceBytes != 0 {
+			return false, false
+		}
+	case 1:
+		if cp.Parts != -1 || cp.Scope != personalUpload.prefix || cp.Scope != p.prefix || cp.SourceName != name ||
+			cp.SourceBytes < 0 || (size >= 0 && size != cp.SourceBytes) || cp.SliceBytes != pkg.PersonalSliceBytes(cp.SourceBytes) {
+			return false, false
+		}
+		width, size, adaptive = cp.SliceBytes, cp.SourceBytes, true
+	default:
+		return false, false
+	}
+	if size >= 0 {
+		var count int64
+		if size > 0 {
+			count = 1 + (size-1)/width
+		}
+		if int64(cp.count()) > count {
+			return false, false
+		}
+	}
+	return adaptive, true
+}
+
+func (cp UploadCheckpoint) validPlan(s pkg.Source, p uploadProfile) bool {
+	adaptive, valid := cp.planFor(p, s.ParentID(), s.Name(), s.Size())
+	if !valid || cp.UploadID == "" {
+		return valid
+	}
+	width := int64(pkg.SliceSize)
+	if adaptive {
+		width = pkg.PersonalSliceBytes(s.Size())
+	}
+	return cp.count() <= s.SliceCount() && sliceBytes(s) == width
+}
+
 type uploadKey struct{}
 type bodyKey struct{}
 type commitCheckKey struct{}
@@ -105,23 +192,34 @@ func (u *uploader) Write(source pkg.Source) error {
 	if source == nil {
 		return errors.New("upload source is nil")
 	}
+	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
+	if track != nil && !track.saved.validPlan(source, u.profile) {
+		return ErrSourceChanged
+	}
+	if err := u.validateSize(source.Size()); err != nil {
+		return err
+	}
+	if track != nil {
+		cp := track.saved
+		if cp.UploadID != "" {
+			finishHash := drive.TimeUploadStage(u.ctx, drive.UploadHash)
+			digest := source.MD5()
+			finishHash()
+			if src, ok := source.(pkg.ErrorSource); ok && src.Err() != nil {
+				return sourceFailure(src.Err())
+			}
+			if digest == "" || digest != cp.MD5 {
+				return ErrSourceChanged
+			}
+		}
+	}
 	if u.profile.scope == invoker.PersonalScope {
 		if err := u.api.invoker.GetContext(u.ctx, "/keepUserSession.action", nil, new(any)); err != nil && !errors.Is(err, io.EOF) {
 			return stageFailure("检查个人云会话", err)
 		}
 	}
-	if err := u.validateSize(source.Size()); err != nil {
-		return err
-	}
-	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
 	if track != nil && track.saved.UploadID != "" {
 		cp := track.saved
-		finishHash := drive.TimeUploadStage(u.ctx, drive.UploadHash)
-		md5 := source.MD5()
-		finishHash()
-		if cp.MD5 != md5 || cp.Parent != source.ParentID() || cp.Parts < 0 || cp.Parts > source.SliceCount() {
-			return ErrSourceChanged
-		}
 		if err := u.uploadParts(source, cp.UploadID); err != nil {
 			return err
 		}
@@ -138,7 +236,15 @@ func (u *uploader) Write(source pkg.Source) error {
 		return errors.New("服务端未命中秒传，无法在没有本地文件的情况下上传")
 	}
 	if track != nil {
-		track.saved = UploadCheckpoint{session.UploadFileId, source.MD5(), source.ParentID(), 0}
+		track.saved = UploadCheckpoint{UploadID: session.UploadFileId, MD5: source.MD5(), Parent: source.ParentID()}
+		if u.profile.scope == invoker.PersonalScope {
+			track.saved.Parts = -1
+			track.saved.PlanVersion = 1
+			track.saved.SliceBytes = sliceBytes(source)
+			track.saved.SourceBytes = source.Size()
+			track.saved.Scope = u.profile.prefix
+			track.saved.SourceName = source.Name()
+		}
 		if err := track.save(track.saved); err != nil {
 			return err
 		}
@@ -281,7 +387,7 @@ func (u *uploader) initUpload(source pkg.Source) (*uploadInfo, error) {
 	params := url.Values{
 		"fileName":  {source.Name()},
 		"fileSize":  {strconv.FormatInt(source.Size(), 10)},
-		"sliceSize": {strconv.Itoa(pkg.SliceSize)},
+		"sliceSize": {strconv.FormatInt(sliceBytes(source), 10)},
 		"extend":    {`{"opScene":"1","relativepath":"","rootfolderid":""}`},
 	}
 	if u.profile.scope != invoker.FamilyScope || !strings.HasPrefix(source.ParentID(), "family:") {
@@ -339,7 +445,7 @@ func (u *uploader) uploadParts(source pkg.Source, uploadID string) error {
 	track, _ := u.ctx.Value(uploadKey{}).(*tracking)
 	start := 0
 	if track != nil {
-		start = track.saved.Parts
+		start = track.saved.count()
 	}
 	for index := start; index < source.SliceCount(); index++ {
 		part := source.Part(int64(index))
@@ -364,7 +470,11 @@ func (u *uploader) uploadParts(source pkg.Source, uploadID string) error {
 			return err
 		}
 		if track != nil {
-			track.saved.Parts = index + 1
+			if track.saved.PlanVersion == 1 {
+				track.saved.Completed = index + 1
+			} else {
+				track.saved.Parts = index + 1
+			}
 			if err := track.save(track.saved); err != nil {
 				return err
 			}
